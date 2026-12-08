@@ -32,7 +32,6 @@
   (define max-line 76)
   (define max-octets 998)
 
-  ;; Characters
 
   (define (char-in? c chars) (and (memv c chars) #t))
 
@@ -102,7 +101,6 @@
     (put-char out (integer->char (bytevector-u8-ref hex-digits (fxsrl b 4))))
     (put-char out (integer->char (bytevector-u8-ref hex-digits (fxand b 15)))))
 
-  ;; Domains (RFC 5890, RFC 3492)
 
   (define (split-string s separator?)
     (let ([n (string-length s)])
@@ -155,7 +153,6 @@
         (invalid who "domain longer than 253 characters" domain))
       ascii))
 
-  ;; Mailboxes (RFC 5322 section 3.4)
 
   (define (dot-atom? s)
     (for-all (lambda (atom) (and (fx> (string-length atom) 0) (string-every atext? atom)))
@@ -189,7 +186,6 @@
                       (and (fx> (string-length name) 0) name)))
                (address->addr-spec who address))))))
 
-  ;; Folding (RFC 5322 section 2.2.3)
 
   (define-record-type field-writer
     (fields who port (mutable column) (mutable started?))
@@ -230,7 +226,6 @@
     (field->string who name
       (lambda (w) (for-each (lambda (token) (put-token! w " " token)) tokens))))
 
-  ;; Encoded words (RFC 2047)
 
   (define encoded-word-prefix-q "=?UTF-8?Q?")
   (define encoded-word-prefix-b "=?UTF-8?B?")
@@ -309,9 +304,7 @@
                       (string-append encoded-word-prefix-b (bytevector->base64 octets) "?="))))
               (loop rest " ")))))))
 
-  ;; Unstructured text (RFC 5322 section 3.2.5)
 
-  ;; Pairs of the white space before a word and the word.
   (define (split-words text)
     (let ([n (string-length text)])
       (let loop ([i 0] [words '()])
@@ -333,21 +326,26 @@
         (fx> (string-length word) (fx- max-line 1))))
 
   (define (put-unstructured! w text)
-    (let loop ([words (split-words (trim-whitespace text))] [first? #t])
-      (unless (null? words)
-        (let ([separator (if first? " " (caar words))])
-          (if (word-needs-encoding? (cdar words))
-              (let run ([words (cdr words)] [text (cdar words)])
-                (if (and (pair? words) (word-needs-encoding? (cdar words)))
-                    (run (cdr words) (string-append text (caar words) (cdar words)))
+    (define (space-before entry) (car entry))
+    (define (word entry) (cdr entry))
+    (define (encoded-entry? entry) (word-needs-encoding? (word entry)))
+    (let loop ([entries (split-words (trim-whitespace text))] [first? #t])
+      (unless (null? entries)
+        (let ([separator (if first? " " (space-before (car entries)))])
+          ;; White space between two encoded words is dropped by the reader,
+          ;; so a run of words to encode becomes one text, spaces included.
+          (if (encoded-entry? (car entries))
+              (let run ([entries (cdr entries)] [text (word (car entries))])
+                (if (and (pair? entries) (encoded-entry? (car entries)))
+                    (run (cdr entries)
+                         (string-append text (space-before (car entries)) (word (car entries))))
                     (begin
                       (put-encoded! w separator text)
-                      (loop words #f))))
+                      (loop entries #f))))
               (begin
-                (put-token! w separator (cdar words))
-                (loop (cdr words) #f)))))))
+                (put-token! w separator (word (car entries)))
+                (loop (cdr entries) #f)))))))
 
-  ;; Header fields
 
   ;; MIME-Version and the Content- fields the body needs are written by
   ;; build-message; a second copy would contradict them.
@@ -444,7 +442,6 @@
       ids)
     (make-header name (generated-field who name ids)))
 
-  ;; Body parts
 
   (define (check-subtype who subtype)
     (check-string who subtype)
@@ -545,10 +542,8 @@
     (let-values ([(message transfer-encoding) (normalize-message who message)])
       (new-message-part message transfer-encoding filename)))
 
-  ;; Quoted-printable (RFC 2045 section 6.7)
 
-  ;; Returns ASCII octets. CRLF and LF are line breaks, written as CRLF; a lone
-  ;; CR is data. Lines keep to 76 characters with the soft line break.
+  ;; A lone CR is encoded as data: as a line break it would change the text.
   (define (quoted-printable-octets bv)
     (let* ([n (bytevector-length bv)]
            [out (make-bytevector (fx+ (fx* 3 n) (fx* 3 (fx+ (fxquotient n 24) 1))))])
@@ -596,7 +591,6 @@
       (assertion-violationf 'bytevector->quoted-printable "~s is not a bytevector" bv))
     (utf8->string (quoted-printable-octets bv)))
 
-  ;; Parameters (RFC 2045 section 5.1, RFC 2231)
 
   (define (attribute-char? c)
     (and (token-char? c) (not (char-in? c '(#\* #\' #\%)))))
@@ -649,7 +643,6 @@
     (generated-field who "Content-Disposition"
       (with-separators (cons "attachment" (if filename (filename-parameters filename) '())))))
 
-  ;; Writing
 
   (define (put-ascii! port s) (put-bytevector port (string->utf8 s)))
 
@@ -771,9 +764,8 @@
       (put-entity! who port body)
       (extract)))
 
-  ;; Identifiers and dates
 
-  ;; GMime's form: the time and 64 random bits, in base 36.
+  ;; The random part keeps identifiers made in the same second apart.
   (define (make-message-id domain)
     (define who 'make-message-id)
     (check-header-text who domain)

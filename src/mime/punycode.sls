@@ -36,7 +36,7 @@
               (put-char out (digit->char (+ t (mod (- q t) (- base t)))))
               (loop (div (- q t) (- base t)) (+ k base)))))))
 
-  ;; RFC 3492 section 6.3. Generic arithmetic: a long input cannot overflow.
+  ;; Generic arithmetic, so a long input cannot overflow (RFC 3492 section 6.4).
   (define (string->punycode s)
     (unless (string? s) (assertion-violationf 'string->punycode "~s is not a string" s))
     (let* ([points (map char->integer (string->list s))]

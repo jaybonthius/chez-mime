@@ -84,7 +84,6 @@
   (let ([colon (let loop ([i 0]) (if (char=? (string-ref field i) #\:) i (loop (+ i 1))))])
     (unfold (substring field (+ colon 1) (string-length field)))))
 
-;; The header fields of a built message, each with its folding.
 (define (message-fields message)
   (let loop ([lines (split-lines (utf8->string message))] [fields '()])
     (cond
@@ -229,8 +228,7 @@
   (field-named (build-message (list from date-header) (make-attachment "application/octet-stream" filename (bytevector 1 2 3)))
                "Content-Disposition"))
 
-;; The index of the first occurrence of pattern in s, or #f.
-(define (string-contains s pattern)
+(define (string-index-of s pattern)
   (let loop ([i 0])
     (and (<= (+ i (string-length pattern)) (string-length s))
          (if (string=? (substring s i (+ i (string-length pattern))) pattern) i (loop (+ i 1))))))
@@ -509,7 +507,7 @@
 (test "filenames needing RFC 2231 continuations"
   (let ([field (disposition-of (apply string-append (make-list 12 "résumé très ")))])
     (check (string-prefix? "Content-Disposition: attachment;\r\n filename*0*=UTF-8''r%C3%A9sum%C3%A9%20" field))
-    (check (string-contains field "\r\n filename*1*=")))
+    (check (string-index-of field "\r\n filename*1*=")))
   (for-each
     (lambda (filename)
       (let ([field (disposition-of filename)])
@@ -540,7 +538,7 @@
                             (make-attachment "image/png" "a.png" (bytevector 137 80 78 71)))))]
          [text (utf8->string message)]
          [outer (find-boundary (field-named message "Content-Type"))]
-         [inner (find-boundary (substring text (string-contains text "multipart/alternative") (string-length text)))])
+         [inner (find-boundary (substring text (string-index-of text "multipart/alternative") (string-length text)))])
     (check (crlf-only? message))
     (check (lines-within? text 76))
     (check (not (string=? outer inner)))
@@ -597,8 +595,8 @@
          [outer (build-message (list from date-header)
                   (make-multipart "mixed" (list (make-text-part "plain" "see attached\n") (make-message-part inner "inner.eml"))))])
     (check (crlf-only? outer))
-    (check (string-contains (utf8->string outer) (utf8->string inner)))
-    (check (string-contains (utf8->string outer) "Content-Disposition: attachment; filename=inner.eml\r\n"))))
+    (check (string-index-of (utf8->string outer) (utf8->string inner)))
+    (check (string-index-of (utf8->string outer) "Content-Disposition: attachment; filename=inner.eml\r\n"))))
 
 (test "every built message has CRLF line ends and lines within 998 octets"
   (let ([message (build-message
