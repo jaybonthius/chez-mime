@@ -1,0 +1,38 @@
+SCHEME ?= scheme
+CAP ?=
+TEST_DIR ?= ../chez-test
+BASE64_DIR ?= ../chez-base64
+OBJ := build/obj
+DEPENDENCIES := $(BASE64_DIR)/build/obj/src:$(TEST_DIR)/build/obj/src
+LIBDIRS := src::$(OBJ)/src:$(DEPENDENCIES)
+TESTS := $(sort $(wildcard tests/*-test.sps))
+
+.PHONY: deps build test bench clean $(TESTS:%=run/%)
+
+deps:
+	$(MAKE) -C $(TEST_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' build
+	$(MAKE) -C $(BASE64_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' TEST_DIR=$(abspath $(TEST_DIR)) build
+
+# Phony so that Chez, which tracks what each object was built against,
+# decides what is stale.
+build:
+	$(CAP) $(SCHEME) -q --libdirs $(DEPENDENCIES) --script build.ss
+
+# One process per test file. A file fails when it exits non-zero or writes
+# to standard error.
+test: $(TESTS:%=run/%)
+
+$(TESTS:%=run/%): run/%: build
+	@err=$$(mktemp); \
+	$(CAP) $(SCHEME) --libdirs '$(LIBDIRS)' --program ./$(OBJ)/$(*:.sps=.so) 2> $$err; \
+	status=$$?; cat $$err >&2; \
+	if [ $$status -ne 0 ] || [ -s $$err ]; then rm -f $$err; echo "FAIL $*" >&2; exit 1; fi; \
+	rm -f $$err
+
+# Level 3 removes Chez's safety checks, so its figures show what they cost.
+bench:
+	$(CAP) $(SCHEME) -q --script bench/bench.ss 2 $(BASE64_DIR)/src
+	$(CAP) $(SCHEME) -q --script bench/bench.ss 3 $(BASE64_DIR)/src
+
+clean:
+	rm -rf build
