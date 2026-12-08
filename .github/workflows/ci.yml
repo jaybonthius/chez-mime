@@ -39,3 +39,6 @@ jobs:
       - run: make -k test
         working-directory: chez-mime
         timeout-minutes: 5
+      - run: make differential
+        working-directory: chez-mime
+        timeout-minutes: 5

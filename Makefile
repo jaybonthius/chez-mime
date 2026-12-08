@@ -3,12 +3,13 @@ CAP ?=
 TEST_DIR ?= ../chez-test
 BASE64_DIR ?= ../chez-base64
 URL_DIR ?= ../chez-url
+PYTHON ?= python3
 OBJ := build/obj
 DEPENDENCIES := $(BASE64_DIR)/build/obj/src:$(URL_DIR)/build/o2/src:$(TEST_DIR)/build/obj/src
 LIBDIRS := src::$(OBJ)/src:$(DEPENDENCIES)
 TESTS := $(sort $(wildcard tests/*-test.sps))
 
-.PHONY: deps build test bench clean $(TESTS:%=run/%)
+.PHONY: deps build test differential bench clean $(TESTS:%=run/%)
 
 deps:
 	$(MAKE) -C $(TEST_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' build
@@ -30,6 +31,9 @@ $(TESTS:%=run/%): run/%: build
 	status=$$?; cat $$err >&2; \
 	if [ $$status -ne 0 ] || [ -s $$err ]; then rm -f $$err; echo "FAIL $*" >&2; exit 1; fi; \
 	rm -f $$err
+
+differential: build
+	$(CAP) $(PYTHON) tests/differential/run.py '$(SCHEME)' '$(LIBDIRS)'
 
 # Level 3 removes Chez's safety checks, so its figures show what they cost.
 bench:
