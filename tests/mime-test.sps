@@ -325,7 +325,8 @@
   (check-equal? "Subject: =?UTF-8?Q?=C3=9Cber?= alles" (subject "Über alles"))
   (check-equal? "Subject: Re: =?UTF-8?Q?caf=C3=A9_cr=C3=A8me?= (draft)" (subject "Re: café crème (draft)"))
   (check-equal? "Subject: =?UTF-8?Q?=3D=3Fnot=3F=3D?= encoded" (subject "=?not?= encoded"))
-  (check-equal? "Subject: a\tb" (subject "a\tb")))
+  (check-equal? "Subject: a\tb" (subject "a\tb"))
+  (check-equal? "Subject: =?UTF-8?Q?=C3=85ngstr=C3=B6m=5Funit=3F?=" (subject "Ångström_unit?")))
 
 (test "long ASCII subjects fold at white space and unfold to the same text"
   (let* ([text (apply string-append "Re:" (map (lambda (i) (format " word~a" i)) (iota 40)))]

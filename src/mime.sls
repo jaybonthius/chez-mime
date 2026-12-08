@@ -235,8 +235,9 @@
   (define encoded-word-prefix-q "=?UTF-8?Q?")
   (define encoded-word-prefix-b "=?UTF-8?B?")
   (define encoded-word-overhead 12)
-  (define max-encoded-word 75)
-  ;; Room for the overhead and the longest character, 4 octets as Q.
+  ;; Room for the overhead and the longest character, 4 octets as Q. A word
+  ;; never exceeds RFC 2047's 75 characters, because it follows white space
+  ;; on a line of at most 76.
   (define min-encoded-word 24)
 
   ;; RFC 2047 section 5 (3) allows only these unencoded in a phrase; using
@@ -299,9 +300,7 @@
                           min-encoded-word))
             (put-newline! w))
           (let ([room (fxmax min-encoded-word
-                             (fxmin max-encoded-word
-                                    (fx- max-line (field-writer-column w)
-                                         (string-length separator))))])
+                             (fx- max-line (field-writer-column w) (string-length separator)))])
             (let-values ([(word rest) (take-word chars room)])
               (let ([octets (bytevector-concatenate word)])
                 (put-on-line! w separator
