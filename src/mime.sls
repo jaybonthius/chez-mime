@@ -383,11 +383,13 @@
       (and (for-all (lambda (word)
                       (and (fx< 0 (string-length word) max-line) (string-every atext? word)))
                     words)
-           (not (string-contains? name "=?"))
            words)))
 
+  ;; RFC 2047 forbids encoded words in a quoted string, but Python's email
+  ;; decodes them there, so a name containing "=?" is itself encoded.
   (define (put-display-name! w separator name)
     (cond
+      [(string-contains? name "=?") (put-encoded! w separator name)]
       [(display-name-atoms name)
        => (lambda (atoms)
             (put-token! w separator (car atoms))

@@ -289,8 +289,8 @@
   (check-equal? "To: =?UTF-8?Q?Andr=C3=A9?= <a@example.com>" (to "André"))
   (check-equal? "To: =?UTF-8?B?5bGx55Sw5aSq6YOO?= <a@example.com>" (to "山田太郎")))
 
-(test "an encoded name that looks like an encoded word is quoted, not decoded"
-  (check-equal? "To: \"=?UTF-8?Q?x?=\" <a@example.com>"
+(test "a name that looks like an encoded word is itself encoded"
+  (check-equal? "To: =?UTF-8?B?PT9VVEYtOD9RP3g/PQ==?= <a@example.com>"
     (header-field make-address-header "To" (list (make-mailbox "=?UTF-8?Q?x?=" "a@example.com")))))
 
 (test "address lists fold after commas"
