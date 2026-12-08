@@ -148,7 +148,6 @@
           [(0) 32] [(1) 9] [(2) 10] [(3) 13] [(4) 61] [(5) (random 256)]
           [else (+ 97 (random 26))])))))
 
-;; The library writes LF and CRLF as CRLF and keeps a lone CR as data.
 (define (line-ends->crlf bv)
   (let-values ([(out extract) (open-bytevector-output-port)])
     (let loop ([i 0])
@@ -314,7 +313,34 @@
           (make-string 90 #\x)
           (apply string-append (make-list 20 "a,b."))
           (apply string-append (make-list 30 "日本語"))
-          (apply string-append (make-list 30 "\x1F600;")))))
+          (apply string-append (make-list 30 "\x1F600;"))
+          (make-string 73 #\\)
+          (make-string 70 #\"))))
+
+(test "a field folds before its first token when the token does not fit"
+  (let ([field (header-field make-text-header (string-append "X-" (make-string 60 #\L)) "se\xF1;or")])
+    (check (lines-within? field 76))
+    (check-equal? " se\xF1;or" (decode-unstructured (field-value field))))
+  (let ([field (header-field make-text-header "Subject" (make-string 75 #\a))])
+    (check (lines-within? field 76))
+    (check-equal? (string-append "Subject: " (make-string 75 #\a)) (unfold field)))
+  (let ([field (header-field make-address-header "Reply-To" (list (make-mailbox (make-string 74 #\a) "a@example.com")))])
+    (check (lines-within? field 76))
+    (check-equal? (string-append "Reply-To: " (make-string 74 #\a) " <a@example.com>") (unfold field)))
+  (check (rejected? (lambda () (make-text-header (make-string 76 #\X) ""))))
+  (check (lines-within? (header-field make-text-header (make-string 75 #\X) "x") 76)))
+
+(test "white space too wide for a line goes inside an encoded word"
+  (for-each
+    (lambda (text)
+      (let ([field (header-field make-text-header "Subject" text)])
+        (check (lines-within? field 76))
+        (check-equal? (string-append " " text) (decode-unstructured (field-value field)))))
+    (list (string-append "a" (make-string 60 #\space) "\xE9;")
+          (string-append "a" (make-string 1000 #\space) "\xE9;")
+          (string-append "a" (make-string 1000 #\space) "b")
+          (string-append "\xE9;" (make-string 100 #\tab) "b")
+          (string-append "a" (make-string 70 #\space) "bbbbb c"))))
 
 (test "subjects"
   (define (subject text) (header-field make-text-header "Subject" text))
@@ -396,6 +422,13 @@
                                              (make-text-header "X-Note" "b"))
                                        body)))))
 
+(test "a From field with several mailboxes needs a Sender field"
+  (let ([two (make-address-header "From" (list (make-mailbox #f "a@example.com") (make-mailbox #f "b@example.com")))]
+        [sender (make-address-header "Sender" (list (make-mailbox #f "a@example.com")))]
+        [body (make-text-part "plain" "x")])
+    (check (rejected? (lambda () (build-message (list two date-header) body))))
+    (check (bytevector? (build-message (list two date-header sender) body)))))
+
 (test "addresses and internationalised domains"
   (define (addr address) (header-field make-address-header "To" (list (make-mailbox #f address))))
   (check-equal? "To: user@xn--bcher-kva.example" (addr "user@bücher.example"))
@@ -404,9 +437,9 @@
   (check-equal? "To: user@xn--mnchen-3ya.de" (addr "user@mu\x308;nchen.de"))
   (check-equal? "To: user@xn--wgv71a119e.jp" (addr "user@日本語。jp"))
   (check-equal? "To: user@xn--fsqu00a.xn--55qx5d" (addr "user@例子．公司"))
-  (check-equal? "To: user@Example.COM" (addr "user@Example.COM"))
+  (check-equal? "To: user@example.com" (addr "user@Example.COM"))
   (let ([longest (string-append (apply string-append (make-list 50 "abcd.")) "com")])
-    (check-equal? (string-append "To: a@" longest) (addr (string-append "a@" longest))))
+    (check-equal? (string-append "To:\r\n a@" longest) (addr (string-append "a@" longest))))
   (check-equal? "To: first.last@example.com" (addr "first.last@example.com"))
   (check-equal? "To: \"john smith\"@example.com" (addr "john smith@example.com"))
   (check-equal? "To: \"a..b\"@example.com" (addr "a..b@example.com"))
@@ -419,6 +452,20 @@
           (string-append "a@" (make-string 64 #\b) ".com")
           (string-append "a@" (apply string-append (make-list 51 "abcd.")) "com")
           "user@b\x1F600;cher.example" "user@a\x2028;b.example")))
+
+(test "domains are mapped as UTS 46 maps them"
+  (define (addr address) (header-field make-address-header "To" (list (make-mailbox #f address))))
+  (check-equal? "To: user@gmail.com" (addr "user@\xFF47;\xFF4D;\xFF41;\xFF49;\xFF4C;\xFF0E;\xFF43;\xFF4F;\xFF4D;"))
+  (check-equal? "To: user@example.com" (addr "user@\xFF25;\xFF38;\xFF21;\xFF2D;\xFF30;\xFF2C;\xFF25;\xFF0E;com"))
+  (check-equal? "To: user@fi.example" (addr "user@\xFB01;.example"))
+  (check-equal? "To: user@example.com" (addr "user@\x1D41E;\x1D431;\x1D41A;\x1D426;\x1D429;\x1D425;\x1D41E;.com"))
+  (check-equal? "To: user@xn--mxa0b.gr" (addr "user@\x391;\x3A3;.gr"))
+  (check-equal? "To: user@xn--strae-oqa.de" (addr "user@stra\xDF;e.de"))
+  (check-equal? "To: user@xn--bcher-kva.example" (addr "user@XN--BCHER-KVA.example"))
+  (check-equal? "@xn--mxa0b.gr>" (let ([id (make-message-id "\x391;\x3A3;.gr")]) (substring id (- (string-length id) 14) (string-length id))))
+  (for-each
+    (lambda (bad) (check (rejected? (lambda () (make-mailbox #f bad)))))
+    '("user@xn--zz.example" "user@xn--a.com" "user@\x2474;.com" "user@1\x5E9;\x5DC;\x5D5;\x5DD;.com")))
 
 (test "message identifiers"
   (let ([id (make-message-id "bücher.example")])
@@ -496,13 +543,32 @@
   (check-equal? "Content-Disposition: attachment; filename=report.pdf" (disposition-of "report.pdf"))
   (check-equal? "Content-Disposition: attachment; filename=\"my report (final).pdf\""
     (disposition-of "my report (final).pdf"))
-  (check-equal? "Content-Disposition: attachment; filename=\"say \\\"hi\\\".txt\"" (disposition-of "say \"hi\".txt"))
   (check-equal? "Content-Disposition: attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf" (disposition-of "résumé.pdf"))
   (check-equal? "Content-Disposition: attachment; filename*=UTF-8''%E6%97%A5%E6%9C%AC.txt" (disposition-of "日本.txt"))
   (check (rejected? (lambda () (make-attachment "text/plain" "" (bytevector)))))
   (check (rejected? (lambda () (make-attachment "text/plain" "a\tb" (bytevector)))))
   (check (rejected? (lambda () (make-attachment "text" "a.txt" (bytevector)))))
   (check (rejected? (lambda () (make-attachment "text/pl ain" "a.txt" (bytevector))))))
+
+(test "filenames Python or Emacs would misread are quoted or in RFC 2231 form"
+  (check-equal? "Content-Disposition: attachment; filename=\"a*b.txt\"" (disposition-of "a*b.txt"))
+  (check-equal? "Content-Disposition: attachment; filename=\"a'b.txt\"" (disposition-of "a'b.txt"))
+  (check-equal? "Content-Disposition: attachment; filename=\"*\"" (disposition-of "*"))
+  (check-equal? "Content-Disposition: attachment; filename*=UTF-8''%3D%3FUTF-8%3FQ%3Fx%3F%3D.txt"
+    (unfold (disposition-of "=?UTF-8?Q?x?=.txt")))
+  (check-equal? "Content-Disposition: attachment; filename*=UTF-8''say%20%22hi%22.txt" (disposition-of "say \"hi\".txt"))
+  (check-equal? "Content-Disposition: attachment; filename*=UTF-8''..%5Cx.txt" (disposition-of "..\\x.txt"))
+  (check-equal? "Content-Disposition: attachment; filename=\"a%b.txt\"" (disposition-of "a%b.txt")))
+
+(test "composite types are not attachments"
+  (for-each
+    (lambda (content-type)
+      (check (rejected? (lambda () (make-attachment content-type "x.eml" (string->utf8 "From: a@b\r\n\r\nhi\r\n"))))))
+    '("message/rfc822" "MESSAGE/RFC822" "message/partial" "message/external-body" "multipart/mixed"
+      "Multipart/Alternative"))
+  (check-equal? "Content-Type: message/global"
+    (field-named (build-message (list from date-header) (make-attachment "message/global" "x.eml" (bytevector)))
+                 "Content-Type")))
 
 (test "filenames needing RFC 2231 continuations"
   (let ([field (disposition-of (apply string-append (make-list 12 "résumé très ")))])

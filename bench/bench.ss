@@ -1,6 +1,7 @@
 (define arguments (command-line-arguments))
 (define level (string->number (car arguments)))
 (define base64-source (cadr arguments))
+(define url-source (caddr arguments))
 (define object-root (format "build/bench/o~a" level))
 
 (define (ensure-directory d)
@@ -10,10 +11,12 @@
 
 (ensure-directory (string-append object-root "/src"))
 (ensure-directory (string-append object-root "/base64"))
+(ensure-directory (string-append object-root "/url"))
 (optimize-level level)
 (library-directories
   (list (cons "src" (string-append object-root "/src"))
-        (cons base64-source (string-append object-root "/base64"))))
+        (cons base64-source (string-append object-root "/base64"))
+        (cons url-source (string-append object-root "/url"))))
 (compile-imported-libraries #t)
 (compile-file-message #f)
 

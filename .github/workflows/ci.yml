@@ -21,11 +21,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: jaybonthius/chez-test
+          ref: 0b4c95f0722ae00eb52c41c71381aa067e06e546
           path: chez-test
       - uses: actions/checkout@v7
         with:
           repository: jaybonthius/chez-base64
+          ref: 240370b7544372a8a7f3d5757f6b3e95071f27ec
           path: chez-base64
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-url
+          ref: ab9133ae0d5db203dee08393569cd09b0003182c
+          path: chez-url
       - uses: jaybonthius/setup-chez-scheme@v1
       - run: make deps build
         working-directory: chez-mime

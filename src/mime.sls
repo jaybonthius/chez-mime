@@ -1,16 +1,15 @@
 (library (mime)
   (export
-    ;; Messages
     build-message
-    ;; Header fields
+
     make-text-header make-address-header make-message-id-header make-mailbox
-    ;; Body parts
+
     make-text-part make-attachment make-multipart make-message-part
-    ;; Values
+
     make-message-id date->rfc5322-string bytevector->quoted-printable
-    ;; Conditions
+
     invalid-mime-value?)
-  (import (chezscheme) (base64) (mime punycode))
+  (import (chezscheme) (base64) (only (url) domain->ascii domain->unicode))
 
   (define-condition-type &invalid-mime-value &error
     make-invalid-mime-value invalid-mime-value?)
@@ -42,9 +41,10 @@
 
   (define (wsp? c) (or (char=? c #\space) (char=? c #\tab)))
 
+  (define atext-specials (string->list "!#$%&'*+-/=?^_`{|}~"))
+
   (define (atext? c)
-    (or (ascii-letter-or-digit? c)
-        (char-in? c (string->list "!#$%&'*+-/=?^_`{|}~"))))
+    (or (ascii-letter-or-digit? c) (char-in? c atext-specials)))
 
   (define tspecials (string->list "()<>@,;:\\\"/[]?="))
 
@@ -63,7 +63,10 @@
     (let ([n (string-length s)] [m (string-length pattern)])
       (let loop ([i 0])
         (and (fx<= (fx+ i m) n)
-             (or (string=? (substring s i (fx+ i m)) pattern)
+             (or (let compare ([k 0])
+                   (or (fx= k m)
+                       (and (char=? (string-ref s (fx+ i k)) (string-ref pattern k))
+                            (compare (fx+ k 1)))))
                  (loop (fx+ i 1)))))))
 
   ;; A control character in a header could end the field and start another;
@@ -111,46 +114,43 @@
            (loop (fx+ i 1) (fx+ i 1) (cons (substring s start i) parts))]
           [else (loop (fx+ i 1) start parts)]))))
 
-  (define (join strings separator)
-    (if (null? strings)
-        ""
-        (fold-left (lambda (s x) (string-append s separator x)) (car strings) (cdr strings))))
-
-  ;; UTS 46 maps the ideographic and fullwidth full stops to ".".
-  (define (label-separator? c)
-    (char-in? c '(#\. #\x3002 #\xFF0E #\xFF61)))
+  (define (dot? c) (char=? c #\.))
 
   (define (ldh? c) (or (ascii-letter-or-digit? c) (char=? c #\-)))
 
-  ;; IDNA 2008 derives its permitted code points from these categories; its
-  ;; per-character exceptions, contextual rules and bidi rules are not applied.
+  (define (host-name-label? label)
+    (let ([n (string-length label)])
+      (and (fx<= 1 n 63)
+           (string-every ldh? label)
+           (not (char=? (string-ref label 0) #\-))
+           (not (char=? (string-ref label (fx- n 1)) #\-)))))
+
+  (define (a-label? label)
+    (and (fx>= (string-length label) 4) (string-ci=? (substring label 0 4) "xn--")))
+
+  ;; IDNA 2008 derives the code points it permits from these categories. UTS
+  ;; 46, as the URL Standard applies it, also permits symbols such as emoji,
+  ;; which no registry following IDNA 2008 issues.
   (define (idn-char? c)
-    (if (char<? c #\x80)
-        (ldh? c)
+    (or (char<? c #\x80)
         (memq (char-general-category c) '(Ll Lu Lo Lm Mn Mc Nd))))
 
-  (define (label->ascii who domain label)
-    (let ([ascii-label
-           (if (string-every (lambda (c) (char<? c #\x80)) label)
-               label
-               (let ([folded (string-downcase (string-normalize-nfc label))])
-                 (unless (string-every idn-char? folded)
-                   (invalid who "invalid character in a domain label" domain))
-                 (string-append "xn--" (string->punycode folded))))])
-      (let ([n (string-length ascii-label)])
-        (unless (and (fx<= 1 n 63)
-                     (string-every ldh? ascii-label)
-                     (not (char=? (string-ref ascii-label 0) #\-))
-                     (not (char=? (string-ref ascii-label (fx- n 1)) #\-)))
-          (invalid who "invalid domain label" domain)))
-      ascii-label))
-
-  (define (domain->ascii who domain)
-    (let ([ascii (join (map (lambda (label) (label->ascii who domain label))
-                            (split-string domain label-separator?))
-                       ".")])
+  ;; The URL Standard's domain-to-ASCII skips UTS 46's hyphen, STD3 and length
+  ;; checks, and returns an ASCII domain without checking its A-labels. Going
+  ;; back to Unicode checks them: an A-label that does not decode to a valid
+  ;; label is left as it was.
+  (define (address-domain who domain)
+    (let ([ascii (domain->ascii domain)])
+      (unless ascii (invalid who "invalid domain" domain))
       (unless (fx<= (string-length ascii) 253)
         (invalid who "domain longer than 253 characters" domain))
+      (unless (for-all host-name-label? (split-string ascii dot?))
+        (invalid who "invalid domain label" domain))
+      (let ([unicode (domain->unicode ascii)])
+        (when (exists a-label? (split-string unicode dot?))
+          (invalid who "invalid domain label" domain))
+        (unless (string-every idn-char? unicode)
+          (invalid who "invalid character in a domain label" domain)))
       ascii))
 
 
@@ -170,7 +170,7 @@
                      (string-every (lambda (c) (char<=? #\space c #\x7e)) local))
           (invalid who "local part must be 1 to 64 printable ASCII characters" address))
         (string-append (if (dot-atom? local) local (quote-string local))
-          "@" (domain->ascii who domain)))))
+          "@" (address-domain who domain)))))
 
   (define-record-type mailbox
     (fields display-name addr-spec)
@@ -188,7 +188,7 @@
 
 
   (define-record-type field-writer
-    (fields who port (mutable column) (mutable started?))
+    (fields who port (mutable column))
     (sealed #t))
 
   (define (put-newline! w)
@@ -201,16 +201,15 @@
       (put-string port separator)
       (put-string port text)
       (field-writer-column-set! w column)
-      (field-writer-started?-set! w #t)
       (when (fx> column max-octets)
         (invalid (field-writer-who w) "header line longer than 998 octets" text))))
 
   ;; Folding goes before the separator, which must be white space, so that
-  ;; unfolding gives back the same text.
+  ;; unfolding gives back the same text. RFC 5322 section 2.2.3 allows a fold
+  ;; before the first token too: that line still holds the field name.
   (define (put-token! w separator token)
-    (when (and (field-writer-started? w)
-               (fx> (fx+ (field-writer-column w) (string-length separator) (string-length token))
-                    max-line))
+    (when (fx> (fx+ (field-writer-column w) (string-length separator) (string-length token))
+               max-line)
       (put-newline! w))
     (put-on-line! w separator token))
 
@@ -219,7 +218,7 @@
       (lambda (port)
         (put-string port name)
         (put-char port #\:)
-        (put-body! (make-field-writer who port (fx+ (string-length name) 1) #f))
+        (put-body! (make-field-writer who port (fx+ (string-length name) 1)))
         (put-string port "\r\n"))))
 
   (define (generated-field who name tokens)
@@ -290,9 +289,8 @@
                     (loop (cdr chars) (cons bv taken) octets* q-octets*))))))
       (let loop ([chars chars] [separator separator])
         (unless (null? chars)
-          (when (and (field-writer-started? w)
-                     (fx< (fx- max-line (field-writer-column w) (string-length separator))
-                          min-encoded-word))
+          (when (fx< (fx- max-line (field-writer-column w) (string-length separator))
+                     min-encoded-word)
             (put-newline! w))
           (let ([room (fxmax min-encoded-word
                              (fx- max-line (field-writer-column w) (string-length separator)))])
@@ -328,22 +326,35 @@
   (define (put-unstructured! w text)
     (define (space-before entry) (car entry))
     (define (word entry) (cdr entry))
-    (define (encoded-entry? entry) (word-needs-encoding? (word entry)))
+    (define (encoded-entry? entry)
+      (or (word-needs-encoding? (word entry))
+          (fx> (fx+ (string-length (space-before entry)) (string-length (word entry))) max-line)))
     (let loop ([entries (split-words (trim-whitespace text))] [first? #t])
       (unless (null? entries)
-        (let ([separator (if first? " " (space-before (car entries)))])
-          ;; White space between two encoded words is dropped by the reader,
-          ;; so a run of words to encode becomes one text, spaces included.
+        (let ([space (if first? " " (space-before (car entries)))])
           (if (encoded-entry? (car entries))
-              (let run ([entries (cdr entries)] [text (word (car entries))])
-                (if (and (pair? entries) (encoded-entry? (car entries)))
-                    (run (cdr entries)
-                         (string-append text (space-before (car entries)) (word (car entries))))
-                    (begin
-                      (put-encoded! w separator text)
-                      (loop entries #f))))
+              ;; White space between two encoded words is dropped by the reader,
+              ;; so a run of words to encode becomes one text, spaces included.
+              ;; White space too wide to share a line with an encoded word goes
+              ;; inside the word, since a folded line cannot be white space alone.
+              (let-values ([(separator lead)
+                            (if (fx<= (fx+ (string-length space) min-encoded-word) max-line)
+                                (values space "")
+                                (values (substring space 0 1) (substring space 1 (string-length space))))]
+                           [(port extract) (open-string-output-port)])
+                (put-string port lead)
+                (put-string port (word (car entries)))
+                (let run ([entries (cdr entries)])
+                  (if (and (pair? entries) (encoded-entry? (car entries)))
+                      (begin
+                        (put-string port (space-before (car entries)))
+                        (put-string port (word (car entries)))
+                        (run (cdr entries)))
+                      (begin
+                        (put-encoded! w separator (extract))
+                        (loop entries #f)))))
               (begin
-                (put-token! w separator (word (car entries)))
+                (put-token! w space (word (car entries)))
                 (loop (cdr entries) #f)))))))
 
 
@@ -357,23 +368,24 @@
     '("Date" "From" "Sender" "Reply-To" "To" "Cc" "Bcc" "Message-ID" "In-Reply-To"
       "References" "Subject"))
 
+  ;; The name and its colon cannot be folded, so they must fit on a line.
   (define (check-header-name who name)
     (check-string who name)
-    (unless (and (fx> (string-length name) 0)
+    (unless (and (fx< 0 (string-length name) max-line)
                  (string-every (lambda (c) (and (printable-ascii? c) (not (char=? c #\:)))) name))
       (invalid who "invalid header field name" name))
     (when (find (lambda (generated) (string-ci=? name generated)) generated-header-names)
       (invalid who "build-message writes this header field itself" name)))
 
   (define-record-type header
-    (fields name field)
+    (fields name field mailbox-count)
     (sealed #t))
 
   (define (make-text-header name text)
     (define who 'make-text-header)
     (check-header-name who name)
     (check-header-text who text)
-    (make-header name (field->string who name (lambda (w) (put-unstructured! w text)))))
+    (make-header name (field->string who name (lambda (w) (put-unstructured! w text))) 0))
 
   (define (display-name-atoms name)
     (let ([words (split-string name (lambda (c) (char=? c #\space)))])
@@ -392,19 +404,20 @@
             (put-token! w separator (car atoms))
             (for-each (lambda (atom) (put-token! w " " atom)) (cdr atoms)))]
       [(and (string-every (lambda (c) (char<=? #\space c #\x7e)) name)
-            (fx< (fx+ (string-length name) 2) max-line))
-       (put-token! w separator (quote-string name))]
+            (let ([quoted (quote-string name)])
+              (and (fx< (string-length quoted) max-line) quoted)))
+       => (lambda (quoted) (put-token! w separator quoted))]
       [else (put-encoded! w separator name)]))
 
   (define (put-mailbox! w mailbox last?)
     (let ([comma (if last? "" ",")]
           [name (mailbox-display-name mailbox)]
           [addr-spec (mailbox-addr-spec mailbox)])
-      (if name
-          (begin
-            (put-display-name! w " " name)
-            (put-token! w " " (string-append "<" addr-spec ">" comma)))
-          (put-token! w " " (string-append addr-spec comma)))))
+      (cond
+        [name
+         (put-display-name! w " " name)
+         (put-token! w " " (string-append "<" addr-spec ">" comma))]
+        [else (put-token! w " " (string-append addr-spec comma))])))
 
   (define (make-address-header name mailboxes)
     (define who 'make-address-header)
@@ -418,7 +431,8 @@
           (let loop ([mailboxes mailboxes])
             (unless (null? mailboxes)
               (put-mailbox! w (car mailboxes) (null? (cdr mailboxes)))
-              (loop (cdr mailboxes))))))))
+              (loop (cdr mailboxes))))))
+      (length mailboxes)))
 
   ;; RFC 5322 section 3.6.4 is stricter; this accepts any identifier an old
   ;; message may carry that cannot break the field.
@@ -440,7 +454,7 @@
         (check-header-text who id)
         (unless (message-id? id) (invalid who "invalid message identifier" id)))
       ids)
-    (make-header name (generated-field who name ids)))
+    (make-header name (generated-field who name ids) 0))
 
 
   (define (check-subtype who subtype)
@@ -463,6 +477,14 @@
     (when (or (fx= (string-length filename) 0) (string-contains? filename "\t"))
       (invalid who "invalid filename" filename)))
 
+  ;; RFC 2045 section 6.4 and RFC 2046 section 5.2 allow no base64 for these;
+  ;; other message subtypes may be encoded, as RFC 6532 section 3.5 says of
+  ;; message/global.
+  (define (composite-type? type subtype)
+    (or (string-ci=? type "multipart")
+        (and (string-ci=? type "message")
+             (exists (lambda (s) (string-ci=? subtype s)) '("rfc822" "partial" "external-body")))))
+
   (define-record-type attachment
     (fields content-type filename data)
     (sealed #t)
@@ -473,7 +495,9 @@
           (check-string who content-type)
           (let ([parts (split-string content-type (lambda (c) (char=? c #\/)))])
             (unless (and (fx= (length parts) 2) (for-all token? parts))
-              (invalid who "invalid content type" content-type)))
+              (invalid who "invalid content type" content-type))
+            (when (composite-type? (car parts) (cadr parts))
+              (invalid who "a composite type cannot be base64-encoded" content-type)))
           (check-filename who filename)
           (unless (bytevector? data) (assertion-violationf who "~s is not a bytevector" data))
           (new content-type filename data)))))
@@ -603,8 +627,7 @@
             (for-each (lambda (b) (put-char out #\%) (put-hex-byte! out b))
                       (bytevector->u8-list (string->utf8 (string c))))))))
 
-  ;; Each parameter is written as a token on its own continuation line,
-  ;; " name=value;", so its width must leave room for the space and ";".
+  ;; A parameter can be folded onto a line of its own, as " name=value;".
   (define (parameter-fits? s) (fx<= (fx+ (string-length s) 2) max-line))
 
   (define (extended-parameters name value)
@@ -623,11 +646,16 @@
                         (fill (cdr units) (string-append text (car units)) #t)
                         (loop units (fx+ index 1) (cons text parameters))))))))))
 
+  ;; Python's email ends a token at "*" or "'", Emacs reads backslashes in a
+  ;; quoted string literally, and both decode "=?" in a quoted string as an
+  ;; encoded word; RFC 2231's form is read the same by all of them.
   (define (filename-parameters filename)
     (let ([simple (cond
-                    [(token? filename) filename]
-                    [(string-every (lambda (c) (char<=? #\space c #\x7e)) filename)
-                     (quote-string filename)]
+                    [(string-every attribute-char? filename) filename]
+                    [(and (string-every (lambda (c) (and (char<=? #\space c #\x7e) (not (char-in? c '(#\" #\\)))))
+                                        filename)
+                          (not (string-contains? filename "=?")))
+                     (string-append "\"" filename "\"")]
                     [else #f])])
       (if (and simple (parameter-fits? (string-append "filename=" simple)))
           (list (string-append "filename=" simple))
@@ -743,11 +771,16 @@
     (unless (for-all header? headers)
       (assertion-violationf who "~s is not a list of header fields" headers))
     (let ([names (map header-name headers)])
+      (define (named? required) (find (lambda (name) (string-ci=? name required)) names))
       (for-each
         (lambda (required)
-          (unless (find (lambda (name) (string-ci=? name required)) names)
+          (unless (named? required)
             (invalid who "a message needs this header field" required)))
         '("From" "Date"))
+      (when (and (exists (lambda (h) (and (string-ci=? (header-name h) "From") (fx> (header-mailbox-count h) 1)))
+                         headers)
+                 (not (named? "Sender")))
+        (invalid who "a From field with several mailboxes needs a Sender field" "Sender"))
       (for-each
         (lambda (single)
           (when (fx> (length (filter (lambda (name) (string-ci=? name single)) names)) 1)
@@ -769,7 +802,7 @@
   (define (make-message-id domain)
     (define who 'make-message-id)
     (check-header-text who domain)
-    (let ([ascii-domain (domain->ascii who domain)])
+    (let ([ascii-domain (address-domain who domain)])
       (string-append "<"
         (string-downcase (number->string (time-second (current-time)) 36))
         "."

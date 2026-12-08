@@ -2,8 +2,9 @@ SCHEME ?= scheme
 CAP ?=
 TEST_DIR ?= ../chez-test
 BASE64_DIR ?= ../chez-base64
+URL_DIR ?= ../chez-url
 OBJ := build/obj
-DEPENDENCIES := $(BASE64_DIR)/build/obj/src:$(TEST_DIR)/build/obj/src
+DEPENDENCIES := $(BASE64_DIR)/build/obj/src:$(URL_DIR)/build/o2/src:$(TEST_DIR)/build/obj/src
 LIBDIRS := src::$(OBJ)/src:$(DEPENDENCIES)
 TESTS := $(sort $(wildcard tests/*-test.sps))
 
@@ -12,14 +13,15 @@ TESTS := $(sort $(wildcard tests/*-test.sps))
 deps:
 	$(MAKE) -C $(TEST_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' build
 	$(MAKE) -C $(BASE64_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' TEST_DIR=$(abspath $(TEST_DIR)) build
+	$(MAKE) -C $(URL_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' TEST_DIR=$(abspath $(TEST_DIR)) LEVEL=2 build
 
 # Phony so that Chez, which tracks what each object was built against,
 # decides what is stale.
 build:
 	$(CAP) $(SCHEME) -q --libdirs $(DEPENDENCIES) --script build.ss
 
-# One process per test file. A file fails when it exits non-zero or writes
-# to standard error.
+# chez-test reports a failure on standard error and still exits 0, so a test
+# file that writes there fails.
 test: $(TESTS:%=run/%)
 
 $(TESTS:%=run/%): run/%: build
@@ -31,8 +33,8 @@ $(TESTS:%=run/%): run/%: build
 
 # Level 3 removes Chez's safety checks, so its figures show what they cost.
 bench:
-	$(CAP) $(SCHEME) -q --script bench/bench.ss 2 $(BASE64_DIR)/src
-	$(CAP) $(SCHEME) -q --script bench/bench.ss 3 $(BASE64_DIR)/src
+	$(CAP) $(SCHEME) -q --script bench/bench.ss 2 $(BASE64_DIR)/src $(URL_DIR)/src
+	$(CAP) $(SCHEME) -q --script bench/bench.ss 3 $(BASE64_DIR)/src $(URL_DIR)/src
 
 clean:
 	rm -rf build
