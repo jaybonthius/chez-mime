@@ -22,8 +22,8 @@ jobs:
         with:
           repository: jaybonthius/chez-test
           path: chez-test
-      # PLACEHOLDER: chez-base64 has no published repository yet; set this
-      # to its owner/name before the first push.
+      # PLACEHOLDER: OWNER stands for chez-base64's repository, which is not
+      # published; CI cannot pass until it is set.
       - uses: actions/checkout@v7
         with:
           repository: OWNER/chez-base64
