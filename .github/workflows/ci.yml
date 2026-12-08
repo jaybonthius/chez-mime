@@ -22,11 +22,9 @@ jobs:
         with:
           repository: jaybonthius/chez-test
           path: chez-test
-      # PLACEHOLDER: OWNER stands for chez-base64's repository, which is not
-      # published; CI cannot pass until it is set.
       - uses: actions/checkout@v7
         with:
-          repository: OWNER/chez-base64
+          repository: jaybonthius/chez-base64
           path: chez-base64
       - uses: jaybonthius/setup-chez-scheme@v1
       - run: make deps build
