@@ -39,6 +39,10 @@ jobs:
       - run: make -k test
         working-directory: chez-mime
         timeout-minutes: 5
+      # Chez's make-date applies the local zone's daylight-saving rules, and
+      # the runners' UTC has none, so a date built through it would pass here.
       - run: make differential
         working-directory: chez-mime
         timeout-minutes: 5
+        env:
+          TZ: Europe/Berlin

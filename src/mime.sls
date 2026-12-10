@@ -369,8 +369,7 @@
       "References" "Subject"))
 
   ;; Free text or an encoded word would break the syntax RFC 5322 section 3.6
-  ;; gives its structured fields (RFC 2047 section 5), so each field it defines
-  ;; is typed by name, as Python's email.headerregistry types them.
+  ;; gives these fields (RFC 2047 section 5).
   (define header-builders
     '(("Date" . make-date-header) ("Resent-Date" . make-date-header)
       ("From" . make-address-header) ("Sender" . make-address-header)
@@ -437,12 +436,23 @@
          (put-token! w " " (string-append "<" addr-spec ">" comma))]
         [else (put-token! w " " (string-append addr-spec comma))])))
 
+  ;; RFC 5322 sections 3.6.2, 3.6.4 and 3.6.6 give each of these one mailbox
+  ;; or one identifier.
+  (define single-value-header-names
+    '("Sender" "Resent-Sender" "Message-ID" "Resent-Message-ID"))
+
+  (define (check-value-count who name values)
+    (when (and (pair? (cdr values))
+               (find (lambda (single) (string-ci=? name single)) single-value-header-names))
+      (invalid who "this header field takes one value" name)))
+
   (define (make-address-header name mailboxes)
     (define who 'make-address-header)
     (check-header-name who name)
     (check-list who mailboxes)
     (unless (and (pair? mailboxes) (for-all mailbox? mailboxes))
       (assertion-violationf who "~s is not a nonempty list of mailboxes" mailboxes))
+    (check-value-count who name mailboxes)
     (make-header name
       (field->string who name
         (lambda (w)
@@ -467,6 +477,7 @@
     (check-header-name who name)
     (check-list who ids)
     (unless (pair? ids) (assertion-violationf who "~s is an empty list" ids))
+    (check-value-count who name ids)
     (for-each
       (lambda (id)
         (check-header-text who id)
@@ -510,11 +521,11 @@
     (let ([n (bytevector-length bv)])
       (define (byte-in? i low high)
         (and (fx< i n) (fx<= low (bytevector-u8-ref bv i) high)))
-      (define (sequence-end i length second-low second-high)
+      (define (sequence-end i size second-low second-high)
         (and (byte-in? (fx+ i 1) second-low second-high)
              (let tail ([k 2])
                (cond
-                 [(fx= k length) (fx+ i length)]
+                 [(fx= k size) (fx+ i size)]
                  [(byte-in? (fx+ i k) #x80 #xBF) (tail (fx+ k 1))]
                  [else #f]))))
       (let loop ([i 0])
@@ -873,28 +884,25 @@
   (define month-names '#("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug" "Sep" "Oct" "Nov" "Dec"))
 
   (define (date->rfc5322-string date)
-    (rfc5322-date 'date->rfc5322-string date))
+    (let ([parts (rfc5322-date-parts 'date->rfc5322-string date)])
+      (fold-left (lambda (text part) (string-append text " " part)) (car parts) (cdr parts))))
 
   ;; RFC 5322 section 3.3 allows folding white space between the parts of a
   ;; date.
   (define (make-date-header name date)
     (define who 'make-date-header)
     (check-header-name who name)
-    (make-header name
-      (generated-field who name (split-string (rfc5322-date who date) (lambda (c) (char=? c #\space))))
-      0))
+    (make-header name (generated-field who name (rfc5322-date-parts who date)) 0))
 
-  (define (rfc5322-date who date)
+  (define (rfc5322-date-parts who date)
     (unless (date? date) (assertion-violationf who "~s is not a date" date))
     (let ([offset (date-zone-offset date)])
       (unless (fx= (fxmod offset 60) 0)
         (invalid who "zone offset is not a whole number of minutes" offset))
       (let ([minutes (fxquotient (fxabs offset) 60)])
-        (format "~a, ~2,'0d ~a ~4,'0d ~2,'0d:~2,'0d:~2,'0d ~a~2,'0d~2,'0d"
-          (vector-ref day-names (date-week-day date))
-          (date-day date)
-          (vector-ref month-names (fx- (date-month date) 1))
-          (date-year date)
-          (date-hour date) (date-minute date) (date-second date)
-          (if (fx< offset 0) "-" "+")
-          (fxquotient minutes 60) (fxremainder minutes 60))))))
+        (list (string-append (vector-ref day-names (date-week-day date)) ",")
+              (format "~2,'0d" (date-day date))
+              (vector-ref month-names (fx- (date-month date) 1))
+              (format "~4,'0d" (date-year date))
+              (format "~2,'0d:~2,'0d:~2,'0d" (date-hour date) (date-minute date) (date-second date))
+              (format "~a~2,'0d~2,'0d" (if (fx< offset 0) "-" "+") (fxquotient minutes 60) (fxremainder minutes 60)))))))

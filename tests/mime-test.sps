@@ -413,11 +413,12 @@
         (lambda (name)
           (for-each
             (lambda (builder)
-              (if (eq? (car builder) (car typed))
-                  (check (not (raised (lambda () ((cdr builder) name)))))
-                  (let ([c (raised (lambda () ((cdr builder) name)))])
-                    (check (and c (invalid-mime-value? c)))
-                    (check-equal? (list name (car typed)) (and c (condition-irritants c))))))
+              (cond
+                [(eq? (car builder) (car typed)) (check (not (raised (lambda () ((cdr builder) name)))))]
+                [else
+                 (let ([c (raised (lambda () ((cdr builder) name)))])
+                   (check (and c (invalid-mime-value? c)))
+                   (check-equal? (list name (car typed)) (and c (condition-irritants c))))]))
             builders))
         (cdr typed)))
     names)
@@ -425,6 +426,26 @@
     (lambda (name)
       (for-each (lambda (builder) (check (not (raised (lambda () ((cdr builder) name)))))) builders))
     '("X-To" "X-Date" "X-Original-Message-ID" "Keywords" "Resent-Subject" "Content-Description")))
+
+(test "fields that take one mailbox or one identifier refuse a list"
+  (let ([two (list (make-mailbox #f "a@example.com") (make-mailbox #f "b@example.com"))])
+    (for-each
+      (lambda (name)
+        (check (rejected? (lambda () (make-address-header name two))))
+        (check (not (raised (lambda () (make-address-header name (list (car two))))))))
+      '("Sender" "Resent-Sender" "sender"))
+    (for-each
+      (lambda (name) (check (not (raised (lambda () (make-address-header name two))))))
+      '("From" "To" "Reply-To" "Resent-From" "X-Sender")))
+  (let ([two '("<a@example.com>" "<b@example.com>")])
+    (for-each
+      (lambda (name)
+        (check (rejected? (lambda () (make-message-id-header name two))))
+        (check (not (raised (lambda () (make-message-id-header name (list (car two))))))))
+      '("Message-ID" "Resent-Message-ID" "MESSAGE-ID"))
+    (for-each
+      (lambda (name) (check (not (raised (lambda () (make-message-id-header name two))))))
+      '("References" "In-Reply-To" "X-Message-IDs"))))
 
 (test "wrong argument types are assertion violations"
   (check-raises assertion-violation? (make-text-header 'Subject "x"))
@@ -546,7 +567,7 @@
   (let* ([name (string-append "X-" (make-string 60 #\L))]
          [field (header-field make-date-header name date)])
     (check (lines-within? field 76))
-    (check-equal? (string-append name ": Fri, 21 Nov 1997 09:55:06 -0600") (unfold field)))
+    (check-equal? (string-append name ": Fri, 21 Nov\r\n 1997 09:55:06 -0600") field))
   (check (rejected? (lambda () (make-date-header "Date" (make-date 0 0 0 0 1 1 2000 30)))))
   (check (rejected? (lambda () (make-date-header "Date\r\nBcc" date))))
   (check (rejected? (lambda () (make-date-header "Content-Type" date))))
@@ -648,7 +669,8 @@
           (bytevector #xED #xBF #xBF) (bytevector #xF0 #x8F #xBF #xBF) (bytevector #xF4 #x90 #x80 #x80)
           (bytevector #xF5 #x80 #x80 #x80) (bytevector #xF8 #x88 #x80 #x80 #x80) (bytevector #xFE)
           (bytevector #xFF) (bytevector #x61 #xC3) (bytevector #xE2 #x82) (bytevector #xF0 #x9F #x98)
-          (bytevector #xC3 #x28) (bytevector #x61 #xE9 #x62))))
+          (bytevector #xC3 #x28) (bytevector #x61 #xE9 #x62) (bytevector #xE2 #x82 #x41)
+          (bytevector #xF0 #x9F #x41 #x80) (bytevector #xF0 #x9F #x98 #x41))))
 
 (test "filenames needing RFC 2231 continuations"
   (let ([field (disposition-of (apply string-append (make-list 12 "résumé très ")))])

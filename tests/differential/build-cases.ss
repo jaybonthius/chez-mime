@@ -11,7 +11,10 @@
        (map (lambda (m) (make-mailbox (car m) (cadr m))) (caddr spec)))]
     [(message-ids) (make-message-id-header (cadr spec) (caddr spec))]
     [(new-message-id) (make-message-id-header (cadr spec) (list (make-message-id (caddr spec))))]
-    [(date) (make-date-header (cadr spec) (apply make-date (caddr spec)))]
+    [(date)
+     (let ([instant (caddr spec)])
+       (make-date-header (cadr spec)
+         (time-utc->date (make-time 'time-utc (car instant) (cadr instant)) (caddr instant))))]
     [else (errorf 'header "unknown header spec ~s" spec)]))
 
 (define (body spec)

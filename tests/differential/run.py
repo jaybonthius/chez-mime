@@ -162,18 +162,52 @@ HEADER_NAMES = ["X-Note", "X-" + "L" * 60, "X-" + "L" * 73, "X-Mailer", "Comment
 
 DATE_HEADER_NAMES = ["Resent-Date", "X-Original-Date", "X-" + "D" * 60, "X-" + "D" * 73]
 
-# RFC 5322 section 3.6: the builder each field it defines needs, typed by name
-# as Python's email.headerregistry types them.
 HEADER_KINDS = {"date": "date", "resent-date": "date", "subject": "text", "comments": "text"}
 HEADER_KINDS.update((name, "address") for name in [
     "from", "sender", "reply-to", "to", "cc", "bcc",
     "resent-from", "resent-sender", "resent-to", "resent-cc", "resent-bcc"])
 HEADER_KINDS.update((name, "message-id") for name in ["message-id", "in-reply-to", "references", "resent-message-id"])
 
+SINGLE_VALUE_HEADER_NAMES = {"sender", "resent-sender", "message-id", "resent-message-id"}
+
+ADDRESS_HEADER_NAMES = ["Resent-To", "Resent-Cc", "Resent-From", "Resent-Sender"]
+
+MESSAGE_ID_HEADER_NAMES = ["In-Reply-To", "Resent-Message-ID"]
+
 MISTYPED_HEADER_NAMES = {
     "text": ["To", "date", "Message-ID", "Resent-Date", "In-Reply-To", "references", "Resent-Bcc", "Sender",
              "Resent-Message-ID"],
     "date": ["Subject", "To", "Message-ID", "Comments", "resent-from"],
+    "address": ["Subject", "Date", "Message-ID", "In-Reply-To", "Comments", "resent-date"],
+    "message-id": ["To", "Subject", "Date", "Resent-From", "comments"],
+}
+
+# A refusal counts only when the library's message names a reason the harness
+# predicted, so a case refused for some other reason cannot pass for it.
+MESSAGE_REASONS = {
+    "control character in a header field": {
+        "control character in a display name", "control character in an address", "control character in a subject",
+        "control character in a text field", "filename", "message identifier"},
+    "invalid domain": {"domain"},
+    "domain longer than 253 characters": {"domain"},
+    "invalid domain label": {"domain"},
+    "invalid character in a domain label": {"domain"},
+    "address has no @": {"address without @"},
+    "local part must be 1 to 64 printable ASCII characters": {"local part"},
+    "invalid header field name": {"header field name"},
+    "build-message writes this header field itself": {"header field the library writes"},
+    "this header field has another builder": {"structured field given to another builder"},
+    "this header field takes one value": {"several values in a single-value field"},
+    "invalid message identifier": {"message identifier"},
+    "invalid media subtype": {"media subtype"},
+    "invalid filename": {"filename"},
+    "invalid content type": {"content type"},
+    "a composite type cannot be base64-encoded": {"composite type"},
+    "text attachment data is not UTF-8": {"text attachment not UTF-8"},
+    "message contains a NUL octet": {"forwarded message"},
+    "message has a line longer than 998 octets": {"forwarded message"},
+    "a From field with several mailboxes needs a Sender field": {"several From mailboxes without Sender"},
+    "zone offset is not a whole number of minutes": {"zone offset not whole minutes"},
 }
 
 SPEC_KINDS = {"text": "text", "address": "address", "message-ids": "message-id", "new-message-id": "message-id",
@@ -291,8 +325,8 @@ def gregorian_twin(year):
     return 2000 + year % 400
 
 
-# Chez's make-date takes years from 1901 and zone offsets up to a day either
-# way.
+# Chez's dates hold zone offsets up to a day either way, and RFC 5322 section
+# 3.3 takes years from 1900.
 def random_date(rng):
     year = rng.randrange(1970, 2100) if rng.random() < 0.8 else rng.randrange(1901, 10000)
     if rng.random() < 0.01:
@@ -310,8 +344,25 @@ def random_date(rng):
     if rng.random() < 0.02:
         shift = rng.choice([1, 30, 59])
         offset = offset - shift if offset > 0 else offset + shift
-    return [rng.randrange(1000000000), rng.randrange(60), rng.randrange(60), rng.randrange(24), day, month, year,
-            offset]
+    hour = rng.randrange(24)
+    # The hour the clocks skip in the European Union and in the United States
+    # since 2007, which a date built through the local zone's rules would
+    # move.
+    if rng.random() < 0.02:
+        year, month, hour = rng.randrange(2007, 2100), 3, 2
+        sundays = [d for d in range(1, 32) if datetime.date(year, 3, d).weekday() == 6]
+        day = rng.choice([sundays[-1], sundays[1]])
+    return [rng.randrange(1000000000), rng.randrange(60), rng.randrange(60), hour, day, month, year, offset]
+
+
+# Chez's make-date normalizes its fields through the C library's mktime in
+# the process's local zone, so a time in that zone's daylight-saving gap moves
+# an hour; time-utc->date does not.
+def date_fields_instant(fields):
+    nanosecond, second, minute, hour, day, month, year, offset = fields
+    twin = gregorian_twin(year)
+    days = (datetime.date(twin, month, day) - datetime.date(1970, 1, 1)).days + (year - twin) // 400 * 146097
+    return [nanosecond, days * 86400 + hour * 3600 + minute * 60 + second - offset, offset]
 
 
 def date_fields_text(fields):
@@ -378,23 +429,38 @@ def random_mailboxes(rng, n):
 
 
 def random_case(rng, i, depth=0, simple=False):
-    expected = {"headers": [], "kinds": [], "dates": []}
+    expected = {"headers": [], "kinds": [], "dates": [], "value-counts": []}
     headers = []
 
     def add(name, spec):
         headers.append(spec)
         expected["headers"].append(name)
         expected["kinds"].append((name, SPEC_KINDS[spec[0]]))
+        if spec[0] in ("address", "message-ids"):
+            expected["value-counts"].append((name, len(spec[2])))
+
+    def value_count(name, most):
+        if name.lower() in SINGLE_VALUE_HEADER_NAMES:
+            return 2 if rng.random() < 0.1 else 1
+        return rng.randrange(1, most + 1)
+
+    # A name already in the case would be refused as a duplicate, hiding
+    # whether the builder refuses it.
+    def extra_name(common, kind):
+        taken = {name.lower() for name in expected["headers"]}
+        rare = [name for name in REFUSED_HEADER_NAMES + MISTYPED_HEADER_NAMES[kind] if name.lower() not in taken]
+        common = [name for name in common if name.lower() not in taken]
+        return usually(rng, common, rare)
 
     def add_date(name):
         fields = random_date(rng)
         expected["dates"].append((name, fields))
-        add(name, [Symbol("date"), name, fields])
+        add(name, [Symbol("date"), name, date_fields_instant(fields)])
 
     expected["from"] = random_mailboxes(rng, 2 if rng.random() < 0.05 else 1)
     add("From", [Symbol("address"), "From", expected["from"]])
-    if len(expected["from"]) > 1 and rng.random() < 0.5:
-        expected["sender"] = random_mailboxes(rng, 1)
+    if (len(expected["from"]) > 1 and rng.random() < 0.5) or rng.random() < 0.1:
+        expected["sender"] = random_mailboxes(rng, value_count("Sender", 1))
         add("Sender", [Symbol("address"), "Sender", expected["sender"]])
     for name in ["To", "Cc", "Reply-To"]:
         if rng.random() < 0.6:
@@ -404,18 +470,30 @@ def random_case(rng, i, depth=0, simple=False):
     add("Subject", [Symbol("text"), "Subject", expected["subject"]])
     add_date("Date")
     expected["id-domain"] = random_domain(rng)
-    add("Message-ID", [Symbol("new-message-id"), "Message-ID", expected["id-domain"]])
+    if rng.random() < 0.01:
+        add("Message-ID", [Symbol("message-ids"), "Message-ID", ["<a-%d@example.com>" % i, "<b-%d@example.com>" % i]])
+    else:
+        add("Message-ID", [Symbol("new-message-id"), "Message-ID", expected["id-domain"]])
     if rng.random() < 0.4:
         ids = ["<ref-%d-%d.%s@example.com>" % (i, k, "x" * rng.randrange(0, 40)) for k in range(rng.randrange(1, 15))]
         ids = [maybe_poisoned(rng, id) for id in ids]
         expected["references"] = ids
         add("References", [Symbol("message-ids"), "References", ids])
     if rng.random() < 0.3:
-        name = usually(rng, HEADER_NAMES, REFUSED_HEADER_NAMES + MISTYPED_HEADER_NAMES["text"])
+        name = extra_name(HEADER_NAMES, "text")
         expected["extra"] = (name, random_subject(rng))
         add(name, [Symbol("text"), name, expected["extra"][1]])
     if rng.random() < 0.2:
-        add_date(usually(rng, DATE_HEADER_NAMES, REFUSED_HEADER_NAMES + MISTYPED_HEADER_NAMES["date"]))
+        add_date(extra_name(DATE_HEADER_NAMES, "date"))
+    if rng.random() < 0.15:
+        name = extra_name(ADDRESS_HEADER_NAMES, "address")
+        expected["extra-address"] = (name, random_mailboxes(rng, value_count(name, 3)))
+        add(name, [Symbol("address"), name, expected["extra-address"][1]])
+    if rng.random() < 0.15:
+        name = extra_name(MESSAGE_ID_HEADER_NAMES, "message-id")
+        ids = ["<extra-%d-%d@example.com>" % (i, k) for k in range(value_count(name, 3))]
+        expected["extra-ids"] = (name, ids)
+        add(name, [Symbol("message-ids"), name, ids])
     if simple:
         text = random_text(rng)
         body = [Symbol("text"), "plain", text], ("text", "plain", text)
@@ -440,80 +518,86 @@ def trim(s):
     return s.strip(" \t")
 
 
-def refusal(expected):
+def refusals(expected):
+    reasons = []
     for name in expected["headers"]:
         if not (0 < len(name) <= 75 and all("!" <= c <= "~" and c != ":" for c in name)):
-            return "header field name"
+            reasons.append("header field name")
         if name.lower() in RESERVED_HEADER_NAMES:
-            return "header field the library writes"
+            reasons.append("header field the library writes")
     for name, kind in expected["kinds"]:
         if HEADER_KINDS.get(name.lower(), kind) != kind:
-            return "structured field given to another builder"
+            reasons.append("structured field given to another builder")
+    for name, count in expected["value-counts"]:
+        if name.lower() in SINGLE_VALUE_HEADER_NAMES and count > 1:
+            reasons.append("several values in a single-value field")
     for _, fields in expected["dates"]:
         if fields[7] % 60 != 0:
-            return "zone offset not whole minutes"
-    for field in ["from", "sender", "to", "cc", "reply-to"]:
-        for name, address in expected.get(field, []):
-            if name is not None and forbidden_control(name):
-                return "control character in a display name"
-            if forbidden_control(address):
-                return "control character in an address"
-            local, at, domain = address.rpartition("@")
-            if not at:
-                return "address without @"
-            if not (1 <= len(local) <= 64 and all(" " <= c <= "~" for c in local)):
-                return "local part"
-            if DOMAINS[domain] is None:
-                return "domain"
+            reasons.append("zone offset not whole minutes")
+    mailboxes = [expected.get(field, []) for field in ["from", "sender", "to", "cc", "reply-to"]]
+    if "extra-address" in expected:
+        mailboxes.append(expected["extra-address"][1])
+    for name, address in (mailbox for mailbox_list in mailboxes for mailbox in mailbox_list):
+        if name is not None and forbidden_control(name):
+            reasons.append("control character in a display name")
+        if forbidden_control(address):
+            reasons.append("control character in an address")
+        local, at, domain = address.rpartition("@")
+        if not at:
+            reasons.append("address without @")
+            continue
+        if not (1 <= len(local) <= 64 and all(" " <= c <= "~" for c in local)):
+            reasons.append("local part")
+        if DOMAINS[domain] is None:
+            reasons.append("domain")
     if DOMAINS[expected["id-domain"]] is None:
-        return "domain"
+        reasons.append("domain")
     if len(expected["from"]) > 1 and "sender" not in expected:
-        return "several From mailboxes without Sender"
+        reasons.append("several From mailboxes without Sender")
     if forbidden_control(expected["subject"]):
-        return "control character in a subject"
+        reasons.append("control character in a subject")
     if "extra" in expected and forbidden_control(expected["extra"][1]):
-        return "control character in a text field"
+        reasons.append("control character in a text field")
     for id in expected.get("references", []):
         if not re.fullmatch(r"<[!-;=?-~]+>", id):
-            return "message identifier"
-    return body_refusal(expected["body"])
+            reasons.append("message identifier")
+    return reasons + body_refusals(expected["body"])
 
 
-def body_refusal(body):
+def body_refusals(body):
     kind = body[0]
+    reasons = []
     if kind == "multipart":
         if not token(body[1]):
-            return "media subtype"
+            reasons.append("media subtype")
         for child in body[2]:
-            reason = body_refusal(child)
-            if reason:
-                return reason
+            reasons += body_refusals(child)
     elif kind == "text":
         if not token(body[1]):
-            return "media subtype"
+            reasons.append("media subtype")
     elif kind == "attachment":
         parts = body[1].split("/")
         if len(parts) != 2 or not all(token(p) for p in parts):
-            return "content type"
-        if parts[0].lower() == "multipart" or body[1].lower() in (
+            reasons.append("content type")
+        elif parts[0].lower() == "multipart" or body[1].lower() in (
                 "message/rfc822", "message/partial", "message/external-body"):
-            return "composite type"
+            reasons.append("composite type")
         if body[2] == "" or forbidden_control(body[2]) or "\t" in body[2]:
-            return "filename"
+            reasons.append("filename")
         if parts[0].lower() == "text":
             try:
                 body[3].decode("utf-8")
             except UnicodeDecodeError:
-                return "text attachment not UTF-8"
+                reasons.append("text attachment not UTF-8")
     elif kind == "message":
         message = normalized_forward(body[1])
         if b"\x00" in message or any(len(line) > 998 for line in message.split(b"\r\n")):
-            return "forwarded message"
+            reasons.append("forwarded message")
         if body[2] is not None and (forbidden_control(body[2]) or "\t" in body[2]):
-            return "filename"
+            reasons.append("filename")
     elif kind == "built":
-        return refusal(body[1])
-    return None
+        reasons += refusals(body[1])
+    return reasons
 
 
 DOT_ATOM_TEXT = r"[A-Za-z0-9!#$%&'*+\-/=?^_`{|}~]+(?:\.[A-Za-z0-9!#$%&'*+\-/=?^_`{|}~]+)*"
@@ -758,6 +842,14 @@ def check_message(message, legacy, expected, label, run):
     for field in ["from", "sender", "to", "cc", "reply-to"]:
         if field in expected:
             check_mailboxes(message, legacy, field, expected[field], label, run)
+    if "extra-address" in expected:
+        check_mailboxes(message, legacy, expected["extra-address"][0].lower(), expected["extra-address"][1], label, run)
+    if "extra-ids" in expected:
+        name, ids = expected["extra-ids"]
+        if legacy[name].split() != ids:
+            run.fail("python: message identifiers", label, "%r for %r" % (legacy[name], ids))
+        elif str(message[name]).split() != ids:
+            run.fail("python: message identifiers", label, "%r for %r" % (str(message[name]), ids))
     if "extra" in expected:
         name, text = expected["extra"]
         check_value(str(message[name]), trim(text), legacy[name], "python: text field", label, run)
@@ -842,18 +934,23 @@ def main():
     built = 0
     for i, ((_, expected), (kind, data)) in enumerate(zip(cases, results)):
         label = "case %d" % i
-        reason = refusal(expected)
+        reasons = refusals(expected)
         if kind == "err":
             text = data.decode("utf-8", "replace")
-            if reason is None:
+            if not reasons:
                 run.fail("refused a case that should build", label, text[:200])
             elif not text.startswith("invalid|"):
                 run.fail("refused with a condition other than &invalid-mime-value", label, text[:200])
             else:
-                run.counts["refused: " + reason] += 1
+                given = MESSAGE_REASONS.get(text.split("|")[1], set()) & set(reasons)
+                if given:
+                    run.counts["refused: " + sorted(given)[0]] += 1
+                else:
+                    run.fail("refused for a reason the harness did not predict", label,
+                             "%s for %s" % (text[:200], reasons))
             continue
-        if reason is not None:
-            run.fail("built a case that should be refused (%s)" % reason, label)
+        if reasons:
+            run.fail("built a case that should be refused (%s)" % reasons[0], label)
             continue
         built += 1
         check_wire(data, expected, label, run)
