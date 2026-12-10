@@ -2,7 +2,7 @@
   (export
     build-message
 
-    make-text-header make-address-header make-message-id-header make-mailbox
+    make-text-header make-address-header make-message-id-header make-date-header make-mailbox
 
     make-text-part make-attachment make-multipart make-message-part
 
@@ -368,6 +368,21 @@
     '("Date" "From" "Sender" "Reply-To" "To" "Cc" "Bcc" "Message-ID" "In-Reply-To"
       "References" "Subject"))
 
+  ;; Free text or an encoded word would break the syntax RFC 5322 section 3.6
+  ;; gives its structured fields (RFC 2047 section 5), so each field it defines
+  ;; is typed by name, as Python's email.headerregistry types them.
+  (define header-builders
+    '(("Date" . make-date-header) ("Resent-Date" . make-date-header)
+      ("From" . make-address-header) ("Sender" . make-address-header)
+      ("Reply-To" . make-address-header) ("To" . make-address-header)
+      ("Cc" . make-address-header) ("Bcc" . make-address-header)
+      ("Resent-From" . make-address-header) ("Resent-Sender" . make-address-header)
+      ("Resent-To" . make-address-header) ("Resent-Cc" . make-address-header)
+      ("Resent-Bcc" . make-address-header)
+      ("Message-ID" . make-message-id-header) ("In-Reply-To" . make-message-id-header)
+      ("References" . make-message-id-header) ("Resent-Message-ID" . make-message-id-header)
+      ("Subject" . make-text-header) ("Comments" . make-text-header)))
+
   ;; The name and its colon cannot be folded, so they must fit on a line.
   (define (check-header-name who name)
     (check-string who name)
@@ -375,7 +390,10 @@
                  (string-every (lambda (c) (and (printable-ascii? c) (not (char=? c #\:)))) name))
       (invalid who "invalid header field name" name))
     (when (find (lambda (generated) (string-ci=? name generated)) generated-header-names)
-      (invalid who "build-message writes this header field itself" name)))
+      (invalid who "build-message writes this header field itself" name))
+    (let ([builder (find (lambda (entry) (string-ci=? name (car entry))) header-builders)])
+      (when (and builder (not (eq? (cdr builder) who)))
+        (invalid who "this header field has another builder" name (cdr builder)))))
 
   (define-record-type header
     (fields name field mailbox-count)
@@ -485,6 +503,39 @@
         (and (string-ci=? type "message")
              (exists (lambda (s) (string-ci=? subtype s)) '("rfc822" "partial" "external-body")))))
 
+  ;; utf8->string replaces what it cannot decode instead of failing. RFC 3629
+  ;; section 4 also refuses overlong forms, surrogates and code points past
+  ;; U+10FFFF.
+  (define (utf-8? bv)
+    (let ([n (bytevector-length bv)])
+      (define (byte-in? i low high)
+        (and (fx< i n) (fx<= low (bytevector-u8-ref bv i) high)))
+      (define (sequence-end i length second-low second-high)
+        (and (byte-in? (fx+ i 1) second-low second-high)
+             (let tail ([k 2])
+               (cond
+                 [(fx= k length) (fx+ i length)]
+                 [(byte-in? (fx+ i k) #x80 #xBF) (tail (fx+ k 1))]
+                 [else #f]))))
+      (let loop ([i 0])
+        (or (fx= i n)
+            (let* ([b (bytevector-u8-ref bv i)]
+                   [next (cond
+                           [(fx< b #x80) (fx+ i 1)]
+                           [(fx<= #xC2 b #xDF) (sequence-end i 2 #x80 #xBF)]
+                           [(fx= b #xE0) (sequence-end i 3 #xA0 #xBF)]
+                           [(fx= b #xED) (sequence-end i 3 #x80 #x9F)]
+                           [(fx<= #xE1 b #xEF) (sequence-end i 3 #x80 #xBF)]
+                           [(fx= b #xF0) (sequence-end i 4 #x90 #xBF)]
+                           [(fx<= #xF1 b #xF3) (sequence-end i 4 #x80 #xBF)]
+                           [(fx= b #xF4) (sequence-end i 4 #x80 #x8F)]
+                           [else #f])])
+              (and next (loop next)))))))
+
+  (define (text-type? content-type)
+    (and (fx> (string-length content-type) 5)
+         (string-ci=? (substring content-type 0 5) "text/")))
+
   (define-record-type attachment
     (fields content-type filename data)
     (sealed #t)
@@ -500,6 +551,8 @@
               (invalid who "a composite type cannot be base64-encoded" content-type)))
           (check-filename who filename)
           (unless (bytevector? data) (assertion-violationf who "~s is not a bytevector" data))
+          (when (and (text-type? content-type) (not (utf-8? data)))
+            (invalid who "text attachment data is not UTF-8" content-type))
           (new content-type filename data)))))
 
   (define (entity? x)
@@ -739,7 +792,14 @@
          (unless (or (fx= n 0) (fx= (bytevector-u8-ref encoded (fx- n 1)) 10))
            (put-ascii! port "=\r\n")))]
       [(attachment? entity)
-       (put-ascii! port (generated-field who "Content-Type" (list (attachment-content-type entity))))
+       (put-ascii! port
+         (generated-field who "Content-Type"
+           (let ([content-type (attachment-content-type entity)])
+             ;; RFC 2046 section 4.1.2: text without a charset parameter is
+             ;; read as US-ASCII.
+             (if (text-type? content-type)
+                 (list (string-append content-type ";") "charset=UTF-8")
+                 (list content-type)))))
        (put-ascii! port "Content-Transfer-Encoding: base64\r\n")
        (put-ascii! port (disposition-field who (attachment-filename entity)))
        (put-ascii! port "\r\n")
@@ -813,7 +873,18 @@
   (define month-names '#("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug" "Sep" "Oct" "Nov" "Dec"))
 
   (define (date->rfc5322-string date)
-    (define who 'date->rfc5322-string)
+    (rfc5322-date 'date->rfc5322-string date))
+
+  ;; RFC 5322 section 3.3 allows folding white space between the parts of a
+  ;; date.
+  (define (make-date-header name date)
+    (define who 'make-date-header)
+    (check-header-name who name)
+    (make-header name
+      (generated-field who name (split-string (rfc5322-date who date) (lambda (c) (char=? c #\space))))
+      0))
+
+  (define (rfc5322-date who date)
     (unless (date? date) (assertion-violationf who "~s is not a date" date))
     (let ([offset (date-zone-offset date)])
       (unless (fx= (fxmod offset 60) 0)

@@ -120,7 +120,7 @@
 (define date (make-date 0 6 55 9 21 11 1997 -21600))
 
 (define from (make-address-header "From" (list (make-mailbox "John Doe" "jdoe@machine.example"))))
-(define date-header (make-text-header "Date" (date->rfc5322-string date)))
+(define date-header (make-date-header "Date" date))
 
 (define (header-field header-maker . arguments)
   (let ([message (build-message (list from date-header (apply header-maker arguments))
@@ -249,7 +249,7 @@
            (list (make-address-header "From" (list (make-mailbox "John Doe" "jdoe@machine.example")))
                  (make-address-header "To" (list (make-mailbox "Mary Smith" "mary@example.net")))
                  (make-text-header "Subject" "Saying Hello")
-                 (make-text-header "Date" (date->rfc5322-string date))
+                 (make-date-header "Date" date)
                  (make-message-id-header "Message-ID" (list "<1234@local.machine.example>")))
            (make-text-part "plain" "This is a message just to say hello.\nSo, \"Hello\".\n"))])
     (check-equal?
@@ -395,6 +395,37 @@
     (lambda (name) (check (rejected? (lambda () (make-text-header name "x")))))
     '("MIME-Version" "content-type" "Content-Transfer-Encoding" "CONTENT-DISPOSITION")))
 
+(test "each structured field has one builder"
+  (define builders
+    (list (cons 'make-text-header (lambda (name) (make-text-header name "x")))
+          (cons 'make-address-header (lambda (name) (make-address-header name (list (make-mailbox #f "a@example.com")))))
+          (cons 'make-message-id-header (lambda (name) (make-message-id-header name (list "<a@example.com>"))))
+          (cons 'make-date-header (lambda (name) (make-date-header name date)))))
+  (define names
+    '((make-text-header "Subject" "Comments" "subject")
+      (make-address-header "From" "Sender" "Reply-To" "To" "Cc" "Bcc" "Resent-From" "Resent-Sender"
+        "Resent-To" "Resent-Cc" "Resent-Bcc" "reply-to" "TO")
+      (make-message-id-header "Message-ID" "In-Reply-To" "References" "Resent-Message-ID" "message-id")
+      (make-date-header "Date" "Resent-Date" "date" "RESENT-DATE")))
+  (for-each
+    (lambda (typed)
+      (for-each
+        (lambda (name)
+          (for-each
+            (lambda (builder)
+              (if (eq? (car builder) (car typed))
+                  (check (not (raised (lambda () ((cdr builder) name)))))
+                  (let ([c (raised (lambda () ((cdr builder) name)))])
+                    (check (and c (invalid-mime-value? c)))
+                    (check-equal? (list name (car typed)) (and c (condition-irritants c))))))
+            builders))
+        (cdr typed)))
+    names)
+  (for-each
+    (lambda (name)
+      (for-each (lambda (builder) (check (not (raised (lambda () ((cdr builder) name)))))) builders))
+    '("X-To" "X-Date" "X-Original-Message-ID" "Keywords" "Resent-Subject" "Content-Description")))
+
 (test "wrong argument types are assertion violations"
   (check-raises assertion-violation? (make-text-header 'Subject "x"))
   (check-raises assertion-violation? (make-text-header "Subject" 'x))
@@ -409,7 +440,9 @@
   (check-raises assertion-violation? (build-message (list from date-header) "body"))
   (check-raises assertion-violation? (build-message (list "From: a@b") (make-text-part "plain" "")))
   (check-raises assertion-violation? (bytevector->quoted-printable "x"))
-  (check-raises assertion-violation? (date->rfc5322-string 0)))
+  (check-raises assertion-violation? (date->rfc5322-string 0))
+  (check-raises assertion-violation? (make-date-header "Date" 0))
+  (check-raises assertion-violation? (make-date-header 'Date date)))
 
 (test "a message needs From and Date, and at most one of each single field"
   (let ([body (make-text-part "plain" "x")]
@@ -495,6 +528,31 @@
     (date->rfc5322-string (make-date 0 0 0 12 29 2 2004 -34200)))
   (check (rejected? (lambda () (date->rfc5322-string (make-date 0 0 0 0 1 1 2000 30))))))
 
+(test "date header fields"
+  (check-equal? "Date: Fri, 21 Nov 1997 09:55:06 -0600"
+    (field-named (build-message (list from date-header) (make-text-part "plain" "")) "Date"))
+  (check-equal? "Resent-Date: Mon, 07 Dec 2026 15:04:05 +0100"
+    (header-field make-date-header "Resent-Date" (make-date 0 5 4 15 7 12 2026 3600)))
+  (check-equal? "X-Original-Date: Fri, 21 Nov 1997 09:55:06 -0600"
+    (header-field make-date-header "X-Original-Date" date))
+  (check-equal? "Date: Thu, 01 Jan 1970 00:00:00 +0000"
+    (field-named (build-message (list from (make-date-header "Date" (make-date 999999999 0 0 0 1 1 1970 0)))
+                                (make-text-part "plain" ""))
+                 "Date"))
+  (check-equal? "X-Date: Sat, 01 Jan 10000 00:00:00 +2400"
+    (header-field make-date-header "X-Date" (make-date 0 0 0 0 1 1 10000 86400)))
+  (check-equal? "X-Date: Fri, 01 Jan 2027 00:00:00 -2400"
+    (header-field make-date-header "X-Date" (make-date 0 0 0 0 1 1 2027 -86400)))
+  (let* ([name (string-append "X-" (make-string 60 #\L))]
+         [field (header-field make-date-header name date)])
+    (check (lines-within? field 76))
+    (check-equal? (string-append name ": Fri, 21 Nov 1997 09:55:06 -0600") (unfold field)))
+  (check (rejected? (lambda () (make-date-header "Date" (make-date 0 0 0 0 1 1 2000 30)))))
+  (check (rejected? (lambda () (make-date-header "Date\r\nBcc" date))))
+  (check (rejected? (lambda () (make-date-header "Content-Type" date))))
+  (check (rejected? (lambda () (build-message (list from date-header (make-date-header "date" date))
+                                              (make-text-part "plain" ""))))))
+
 (test "quoted-printable"
   (check-equal? "" (bytevector->quoted-printable (bytevector)))
   (check-equal? "a=3Db" (bytevector->quoted-printable (string->utf8 "a=b")))
@@ -569,6 +627,28 @@
   (check-equal? "Content-Type: message/global"
     (field-named (build-message (list from date-header) (make-attachment "message/global" "x.eml" (bytevector)))
                  "Content-Type")))
+
+(test "text attachments are labelled UTF-8 and must be UTF-8"
+  (define (content-type-of content-type data)
+    (field-named (build-message (list from date-header) (make-attachment content-type "a.txt" data))
+                 "Content-Type"))
+  (check-equal? "Content-Type: text/plain; charset=UTF-8" (content-type-of "text/plain" (string->utf8 "h\xE9;llo")))
+  (check-equal? "Content-Type: TEXT/Csv; charset=UTF-8" (content-type-of "TEXT/Csv" (bytevector)))
+  (check-equal? "Content-Type: text/plain; charset=UTF-8"
+    (content-type-of "text/plain" (string->utf8 "\x0;\x7F;\x80;\x7FF;\x800;\xD7FF;\xE000;\xFEFF;\xFFFF;\x10000;\x10FFFF;")))
+  (check-equal? "Content-Type: application/octet-stream" (content-type-of "application/octet-stream" (bytevector 255)))
+  (check-equal? "Content-Type: message/global" (content-type-of "message/global" (string->utf8 "From: a@b\r\n\r\nhi\r\n")))
+  (for-each
+    (lambda (data)
+      (check (rejected? (lambda () (make-attachment "text/plain" "a.txt" data))))
+      (check (rejected? (lambda () (make-attachment "Text/HTML" "a.html" data))))
+      (check (not (raised (lambda () (make-attachment "application/octet-stream" "a.bin" data))))))
+    (list (bytevector #x80) (bytevector #xBF) (bytevector #xC0 #xAF) (bytevector #xC1 #xBF)
+          (bytevector #xE0 #x80 #xAF) (bytevector #xE0 #x9F #xBF) (bytevector #xED #xA0 #x80)
+          (bytevector #xED #xBF #xBF) (bytevector #xF0 #x8F #xBF #xBF) (bytevector #xF4 #x90 #x80 #x80)
+          (bytevector #xF5 #x80 #x80 #x80) (bytevector #xF8 #x88 #x80 #x80 #x80) (bytevector #xFE)
+          (bytevector #xFF) (bytevector #x61 #xC3) (bytevector #xE2 #x82) (bytevector #xF0 #x9F #x98)
+          (bytevector #xC3 #x28) (bytevector #x61 #xE9 #x62))))
 
 (test "filenames needing RFC 2231 continuations"
   (let ([field (disposition-of (apply string-append (make-list 12 "résumé très ")))])

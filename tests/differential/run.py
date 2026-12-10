@@ -1,5 +1,6 @@
 import base64
 import collections
+import datetime
 import email
 import email.policy
 import email.utils
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from email.header import decode_header, make_header
+from email.message import EmailMessage
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -34,6 +36,9 @@ INTENDED = {
     "identifier outside RFC 5322 rewritten":
         "the References parser rewrites an identifier that is not an RFC 5322 section 3.6.4 msg-id, which "
         "the library passes on as an old message may carry it; the legacy parser reads the exact field",
+    "date outside Python's datetime":
+        "RFC 5322 section 3.3 allows a year past 9999 and a zone of +2400 or -2400, which datetime cannot "
+        "hold, so email.headerregistry records a defect; email.utils.parsedate_tz reads the exact fields",
 }
 
 
@@ -47,6 +52,8 @@ def scheme_datum(x):
     if x is True:
         return "#t"
     if isinstance(x, Symbol):
+        return str(x)
+    if isinstance(x, int):
         return str(x)
     if isinstance(x, str):
         return '"' + "".join(c if " " <= c <= "~" and c not in '"\\' else "\\x%x;" % ord(c) for c in x) + '"'
@@ -146,12 +153,34 @@ FILENAMES = ["report.pdf", "my report (final).pdf", "résumé.pdf", "日本語�
              "*", "'", "%"]
 
 CONTENT_TYPES = ["application/octet-stream", "image/png", "text/plain", "application/pdf", "Application/X-Weird",
-                 "text/html", "message/global"]
+                 "text/html", "message/global", "Text/CSV"]
 
 REFUSED_CONTENT_TYPES = ["message/rfc822", "multipart/mixed", "MESSAGE/Partial", "message/external-body",
                          "application/pdf; name=x", "text/", "image/p@g"]
 
 HEADER_NAMES = ["X-Note", "X-" + "L" * 60, "X-" + "L" * 73, "X-Mailer", "Comments"]
+
+DATE_HEADER_NAMES = ["Resent-Date", "X-Original-Date", "X-" + "D" * 60, "X-" + "D" * 73]
+
+# RFC 5322 section 3.6: the builder each field it defines needs, typed by name
+# as Python's email.headerregistry types them.
+HEADER_KINDS = {"date": "date", "resent-date": "date", "subject": "text", "comments": "text"}
+HEADER_KINDS.update((name, "address") for name in [
+    "from", "sender", "reply-to", "to", "cc", "bcc",
+    "resent-from", "resent-sender", "resent-to", "resent-cc", "resent-bcc"])
+HEADER_KINDS.update((name, "message-id") for name in ["message-id", "in-reply-to", "references", "resent-message-id"])
+
+MISTYPED_HEADER_NAMES = {
+    "text": ["To", "date", "Message-ID", "Resent-Date", "In-Reply-To", "references", "Resent-Bcc", "Sender",
+             "Resent-Message-ID"],
+    "date": ["Subject", "To", "Message-ID", "Comments", "resent-from"],
+}
+
+SPEC_KINDS = {"text": "text", "address": "address", "message-ids": "message-id", "new-message-id": "message-id",
+              "date": "date"}
+
+MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 REFUSED_HEADER_NAMES = ["X-" + "L" * 74, "X-Bad Name", "X-Bad:Name", "Content-Type", "mime-version", "Subjéct",
                         "X-\x7f"]
@@ -239,6 +268,69 @@ def random_bytes(rng, n):
     return bytes(rng.randrange(256) for _ in range(n))
 
 
+# The bounds of RFC 3629's UTF-8 grammar, where a decoder that accepts
+# overlong forms, surrogates or code points past U+10FFFF goes wrong.
+UTF_8_EDGE_BYTES = [0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xED,
+                    0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xF8, 0xFE, 0xFF]
+
+
+def random_attachment_data(rng, content_type):
+    r = rng.random()
+    if content_type.lower().startswith("text/") and r < 0.93:
+        text = random_text(rng).encode("utf-8")
+        if r < 0.85:
+            return text
+        k = rng.randrange(len(text) + 1)
+        return text[:k] + bytes(rng.choice(UTF_8_EDGE_BYTES) for _ in range(rng.randrange(1, 5))) + text[k:]
+    return random_bytes(rng, rng.choice([0, 1, 2, 3, 57, 58, 1000, rng.randrange(0, 5000)]))
+
+
+# The Gregorian calendar repeats every 400 years, which lets the weekday and
+# month length of a year past datetime's 9999 come from datetime.
+def gregorian_twin(year):
+    return 2000 + year % 400
+
+
+# Chez's make-date takes years from 1901 and zone offsets up to a day either
+# way.
+def random_date(rng):
+    year = rng.randrange(1970, 2100) if rng.random() < 0.8 else rng.randrange(1901, 10000)
+    if rng.random() < 0.01:
+        year = rng.randrange(10000, 100000)
+    month = rng.randrange(1, 13)
+    twin = gregorian_twin(year)
+    days = (datetime.date(twin + month // 12, month % 12 + 1, 1) - datetime.date(twin, month, 1)).days
+    day = rng.randrange(1, days + 1)
+    if rng.random() < 0.5:
+        offset = rng.choice([0, 3600, -18000, 19800, -34200, 20700, 50400, -43200])
+    else:
+        offset = rng.randrange(-96, 97) * 900
+    if rng.random() < 0.01:
+        offset = rng.choice([86400, -86400])
+    if rng.random() < 0.02:
+        shift = rng.choice([1, 30, 59])
+        offset = offset - shift if offset > 0 else offset + shift
+    return [rng.randrange(1000000000), rng.randrange(60), rng.randrange(60), rng.randrange(24), day, month, year,
+            offset]
+
+
+def date_fields_text(fields):
+    _, second, minute, hour, day, month, year, offset = fields
+    weekday = datetime.date(gregorian_twin(year), month, day).weekday()
+    minutes = abs(offset) // 60
+    return "%s, %02d %s %04d %02d:%02d:%02d %s%02d%02d" % (
+        DAY_NAMES[weekday], day, MONTH_NAMES[month - 1], year, hour, minute, second, "-" if offset < 0 else "+",
+        minutes // 60, minutes % 60)
+
+
+def date_fields_datetime(fields):
+    _, second, minute, hour, day, month, year, offset = fields
+    if year > 9999 or abs(offset) >= 86400:
+        return None
+    return datetime.datetime(year, month, day, hour, minute, second,
+                             tzinfo=datetime.timezone(datetime.timedelta(seconds=offset)))
+
+
 def random_forwarded_message(rng, i):
     eol = rng.choice(["\n", "\r\n"])
     subject = rng.choice(["plain inner", "héllo raw UTF-8 Ünïcödé", "=?UTF-8?Q?encoded_inner?=", "日本語の件名"])
@@ -268,7 +360,7 @@ def random_body(rng, depth, i):
             filename = maybe_poisoned(rng, rng.choice(FILENAMES))
         else:
             filename = random_chars(rng, rng.randrange(1, 120), "ab .;=\"'*%é日\U0001F600\\<>")
-        data = random_bytes(rng, rng.choice([0, 1, 2, 3, 57, 58, 1000, rng.randrange(0, 5000)]))
+        data = random_attachment_data(rng, content_type)
         return ([Symbol("attachment"), content_type, filename, data],
                 ("attachment", content_type, filename, data))
     if r < 0.95:
@@ -286,12 +378,18 @@ def random_mailboxes(rng, n):
 
 
 def random_case(rng, i, depth=0, simple=False):
-    expected = {"headers": []}
+    expected = {"headers": [], "kinds": [], "dates": []}
     headers = []
 
     def add(name, spec):
         headers.append(spec)
         expected["headers"].append(name)
+        expected["kinds"].append((name, SPEC_KINDS[spec[0]]))
+
+    def add_date(name):
+        fields = random_date(rng)
+        expected["dates"].append((name, fields))
+        add(name, [Symbol("date"), name, fields])
 
     expected["from"] = random_mailboxes(rng, 2 if rng.random() < 0.05 else 1)
     add("From", [Symbol("address"), "From", expected["from"]])
@@ -304,7 +402,7 @@ def random_case(rng, i, depth=0, simple=False):
             add(name, [Symbol("address"), name, expected[name.lower()]])
     expected["subject"] = random_subject(rng)
     add("Subject", [Symbol("text"), "Subject", expected["subject"]])
-    add("Date", [Symbol("date"), "Date"])
+    add_date("Date")
     expected["id-domain"] = random_domain(rng)
     add("Message-ID", [Symbol("new-message-id"), "Message-ID", expected["id-domain"]])
     if rng.random() < 0.4:
@@ -313,9 +411,11 @@ def random_case(rng, i, depth=0, simple=False):
         expected["references"] = ids
         add("References", [Symbol("message-ids"), "References", ids])
     if rng.random() < 0.3:
-        name = usually(rng, HEADER_NAMES, REFUSED_HEADER_NAMES)
+        name = usually(rng, HEADER_NAMES, REFUSED_HEADER_NAMES + MISTYPED_HEADER_NAMES["text"])
         expected["extra"] = (name, random_subject(rng))
         add(name, [Symbol("text"), name, expected["extra"][1]])
+    if rng.random() < 0.2:
+        add_date(usually(rng, DATE_HEADER_NAMES, REFUSED_HEADER_NAMES + MISTYPED_HEADER_NAMES["date"]))
     if simple:
         text = random_text(rng)
         body = [Symbol("text"), "plain", text], ("text", "plain", text)
@@ -346,6 +446,12 @@ def refusal(expected):
             return "header field name"
         if name.lower() in RESERVED_HEADER_NAMES:
             return "header field the library writes"
+    for name, kind in expected["kinds"]:
+        if HEADER_KINDS.get(name.lower(), kind) != kind:
+            return "structured field given to another builder"
+    for _, fields in expected["dates"]:
+        if fields[7] % 60 != 0:
+            return "zone offset not whole minutes"
     for field in ["from", "sender", "to", "cc", "reply-to"]:
         for name, address in expected.get(field, []):
             if name is not None and forbidden_control(name):
@@ -394,6 +500,11 @@ def body_refusal(body):
             return "composite type"
         if body[2] == "" or forbidden_control(body[2]) or "\t" in body[2]:
             return "filename"
+        if parts[0].lower() == "text":
+            try:
+                body[3].decode("utf-8")
+            except UnicodeDecodeError:
+                return "text attachment not UTF-8"
     elif kind == "message":
         message = normalized_forward(body[1])
         if b"\x00" in message or any(len(line) > 998 for line in message.split(b"\r\n")):
@@ -604,6 +715,18 @@ def check_body(body, tree, label, run):
                 run.fail("python: attachment bytes", label, "%d bytes of %s" % (len(body[3]), body[1]))
         elif part.get_payload(decode=True) != body[3]:
             run.fail("python: attachment bytes", label, "%d bytes" % len(body[3]))
+        params = [(k.lower(), v.lower()) for k, v in part.get_params()[1:]]
+        if part.get_content_maintype() == "text":
+            text = body[3].decode("utf-8")
+            reference = EmailMessage()
+            reference.set_content(text, subtype=part.get_content_subtype())
+            if params != [(k.lower(), v.lower()) for k, v in reference.get_params()[1:]]:
+                run.fail("python: text attachment parameters", label, "%r for %r" % (params, reference.get_params()))
+            if part.get_content() != text:
+                run.fail("python: text attachment content", label, "%d bytes" % len(body[3]))
+            run.counts["checked: text attachment"] += 1
+        elif params:
+            run.fail("python: attachment parameters", label, repr(params))
     elif kind in ("message", "built"):
         if part.get_content_type() != "message/rfc822":
             run.fail("python: forwarded type", label, part.get_content_type())
@@ -650,7 +773,40 @@ def check_message(message, legacy, expected, label, run):
             run.intended("identifier outside RFC 5322 rewritten", label, str(message["References"])[:80])
         else:
             run.fail("python: References", label, str(message["References"])[:80])
+    for name, fields in expected["dates"]:
+        check_date(message, legacy, name, fields, label, run)
     check_body(expected["body"], python_tree(message, legacy), label, run)
+
+
+def check_date(message, legacy, name, fields, label, run):
+    want = date_fields_datetime(fields)
+    text = date_fields_text(fields)
+    if want is not None and email.utils.format_datetime(want) != text:
+        run.fail("python: date text differs from format_datetime", label, "%r for %r" % (text, want))
+    wire = re.sub(r"\r?\n", "", legacy[name]).strip(" \t")
+    if wire != text:
+        run.fail("wire: date", label, "%r for %r" % (wire, text))
+    try:
+        header = message[name]
+        defects = header.defects
+        # email.headerregistry types only Date and Resent-Date as dates.
+        got = header.datetime if hasattr(header, "datetime") else email.utils.parsedate_to_datetime(str(header))
+    except ValueError as e:
+        got, defects = None, [e]
+    if want is None:
+        parsed = email.utils.parsedate_tz(wire)
+        _, second, minute, hour, day, month, year, offset = fields
+        if got is None and parsed is not None and \
+                parsed[:6] + parsed[9:] == (year, month, day, hour, minute, second, offset):
+            run.intended("date outside Python's datetime", label, wire)
+        else:
+            run.fail("python: date", label, "%r read as %r and %r" % (wire, got, parsed))
+        return
+    for defect in defects:
+        run.fail("python: date defect " + type(defect).__name__, label, str(defect)[:100])
+    if got != want or got.utcoffset() != want.utcoffset():
+        run.fail("python: date", label, "%r for %r" % (got, want))
+    run.counts["checked: date field"] += 1
 
 
 def read_results(path):

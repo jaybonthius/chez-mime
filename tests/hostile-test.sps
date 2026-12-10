@@ -59,7 +59,7 @@
 
 (define required-headers
   (list (make-address-header "From" (list (make-mailbox #f "a@example.com")))
-        (make-text-header "Date" (date->rfc5322-string (make-date 0 0 0 0 1 1 2000 0)))))
+        (make-date-header "Date" (make-date 0 0 0 0 1 1 2000 0))))
 
 (define (attachment-named filename)
   (build-message required-headers (make-attachment "text/plain" filename (bytevector))))

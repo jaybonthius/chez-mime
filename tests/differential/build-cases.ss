@@ -3,8 +3,6 @@
 (define cases-file (car (command-line-arguments)))
 (define results-file (cadr (command-line-arguments)))
 
-(define date (make-date 0 5 4 15 7 12 2026 3600))
-
 (define (header spec)
   (case (car spec)
     [(text) (make-text-header (cadr spec) (caddr spec))]
@@ -13,7 +11,7 @@
        (map (lambda (m) (make-mailbox (car m) (cadr m))) (caddr spec)))]
     [(message-ids) (make-message-id-header (cadr spec) (caddr spec))]
     [(new-message-id) (make-message-id-header (cadr spec) (list (make-message-id (caddr spec))))]
-    [(date) (make-text-header (cadr spec) (date->rfc5322-string date))]
+    [(date) (make-date-header (cadr spec) (apply make-date (caddr spec)))]
     [else (errorf 'header "unknown header spec ~s" spec)]))
 
 (define (body spec)

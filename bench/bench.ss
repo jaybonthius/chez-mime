@@ -51,7 +51,7 @@
     (list (make-address-header "From" (list (make-mailbox "Jörg Müller" "joerg@bücher.example")))
           (make-address-header "To" (list (make-mailbox "Mary Smith" "mary@example.net")))
           (make-text-header "Subject" (format "Réunion numéro ~a: ordre du jour" i))
-          (make-text-header "Date" (date->rfc5322-string date))
+          (make-date-header "Date" date)
           (make-message-id-header "Message-ID" (list (make-message-id "bücher.example"))))
     (make-text-part "plain" body-text)))
 
@@ -60,7 +60,7 @@
 (define (large-message)
   (build-message
     (list (make-address-header "From" (list (make-mailbox "Jörg Müller" "joerg@bücher.example")))
-          (make-text-header "Date" (date->rfc5322-string date)))
+          (make-date-header "Date" date))
     (make-multipart "mixed"
       (list (make-text-part "plain" body-text)
             (make-attachment "application/octet-stream" "données.bin" attachment)))))
